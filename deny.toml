@@ -8,17 +8,6 @@
 # version = 2 schema (cargo-deny 0.14+).
 version = 2
 yanked = "deny"
-ignore = [
-    # Add advisory IDs here only with a one-line WHY and a date.
-    # e.g. "RUSTSEC-2024-XXXX",  # tracked in #99, no upstream fix yet (2026-05-06)
-    # quick-xml DoS advisories (quadratic dup-attr check / unbounded ns alloc).
-    # Only reachable via wayland-scanner, a build-time proc-macro parsing the
-    # crate's own vendored Wayland protocol XML: no untrusted input, no runtime
-    # exposure. Patched only in quick-xml >= 0.41, which wayland-scanner 0.31
-    # cannot take; drop these once wayland-scanner bumps past 0.41 (2026-07-04).
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
-]
 
 [licenses]
 version = 2

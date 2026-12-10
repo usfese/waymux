@@ -50,6 +50,8 @@ pub enum ParamType {
     /// JSON array string). Rendered in the schema as `type: string` with a note
     /// that it must contain JSON.
     JsonStringT,
+    /// An operation object serialized into a single CLI `--op` argument.
+    JsonObjectT,
     /// An array of strings, rendered as repeated positional args (used by
     /// `tag`'s trailing `tags...`).
     StringArrayT,
@@ -133,7 +135,7 @@ pub fn tools() -> &'static [ToolSpec] {
     &TOOLS
 }
 
-static TOOLS: [ToolSpec; 23] = [
+static TOOLS: [ToolSpec; 25] = [
     ToolSpec {
         name: "waymux_ls",
         verb: "ls",
@@ -609,6 +611,61 @@ static TOOLS: [ToolSpec; 23] = [
                       a null url (local-only).",
         params: &[pos("name", ParamType::StringT, true, "Session name.")],
     },
+    ToolSpec {
+        name: "waymux_accessibility",
+        verb: "accessibility",
+        argv: &["accessibility"],
+        description: "Enable a private AT-SPI bus, read a native window's accessibility tree, \
+                      or run ordered semantic actions and assertions (local-only).",
+        params: &[
+            pos("name", ParamType::StringT, true, "Session name."),
+            flag(
+                "op",
+                "op",
+                ParamType::JsonObjectT,
+                true,
+                "Operation: {kind:enable} before spawning the app; {kind:snapshot, window_id}; \
+                 {kind:run, window_id, steps}. Each step has a kind (invoke, set_text, expect, \
+                 or wait_absent) and target:{role?,name?} with exact labels. invoke accepts \
+                 action?, set_text requires text, expect accepts text? and timeout_ms?, \
+                 wait_absent accepts timeout_ms?.",
+            ),
+            flag(
+                "trace_dir",
+                "trace-dir",
+                ParamType::StringT,
+                false,
+                "For run: a new absolute directory for before/after state and PNG evidence.",
+            ),
+        ],
+    },
+    ToolSpec {
+        name: "waymux_browser",
+        verb: "browser",
+        argv: &["browser"],
+        description: "Drive Chromium started in this Waymux session with a fresh private \
+                      profile (local-only). Cannot attach to your host browser.",
+        params: &[
+            pos("name", ParamType::StringT, true, "Session name."),
+            flag(
+                "op",
+                "op",
+                ParamType::JsonObjectT,
+                true,
+                "Operation object: kind is start (absolute executable), tabs, new_tab (url), \
+                 navigate (tab,url), snapshot/screenshot/close_tab (tab), click (tab,selector), \
+                 type (tab,selector,text), upload (tab,selector,paths), downloads, or stop. \
+                 Use tab IDs returned by tabs or new_tab; selectors are CSS.",
+            ),
+            flag(
+                "trace_dir",
+                "trace-dir",
+                ParamType::StringT,
+                false,
+                "For navigate/click/type/upload: new absolute directory for before/after evidence.",
+            ),
+        ],
+    },
 ];
 
 /// Look up a tool spec by its MCP tool name.
@@ -626,6 +683,12 @@ fn schema_type_fragment(p: &Param) -> Value {
         ParamType::JsonStringT => json!({
             "type": "string",
             "description": format!("{} (must be a JSON-encoded string)", p.description),
+        }),
+        ParamType::JsonObjectT => json!({
+            "type": "object",
+            "properties": { "kind": { "type": "string" } },
+            "required": ["kind"],
+            "description": p.description,
         }),
         ParamType::StringArrayT => json!({
             "type": "array",

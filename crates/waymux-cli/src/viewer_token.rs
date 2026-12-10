@@ -94,19 +94,19 @@ fn b64url(bytes: &[u8]) -> String {
 /// The private key is generated here, used once, and dropped on return — never
 /// persisted, printed, or written to disk.
 pub fn mint(vm_session_id: Uuid, exp_secs: u64, sub: Option<Uuid>) -> Result<MintedViewerToken> {
-    use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    // Ephemeral keypair. `signing` is the secret half; it is a local binding
-    // that goes out of scope (and is dropped) when this function returns. We
-    // never serialize, log, or persist it.
-    let signing = SigningKey::generate(&mut OsRng);
-    let public_key_bytes = signing.verifying_key().to_bytes();
+    // Generate the seed directly; no encoded private key is needed.
+    let seed = ring::rand::generate::<[u8; 32]>(&SystemRandom::new())
+        .map_err(|_| anyhow::anyhow!("generate viewer signing seed"))?;
+    let signing = Ed25519KeyPair::from_seed_unchecked(&seed.expose())
+        .map_err(|_| anyhow::anyhow!("create Ed25519 viewer signing key"))?;
     // STANDARD base64 (with padding) — the form the bridge / session env var
     // `WAYMUX_VIEWER_TOKEN_ED25519_PK` expects (python helper uses
     // `base64.standard_b64encode`; waymux-api uses `public_key_b64()` which is
     // also STANDARD base64). Go decodes it with `base64.StdEncoding`.
-    let public_key_b64 = base64::engine::general_purpose::STANDARD.encode(public_key_bytes);
+    let public_key_b64 = base64::engine::general_purpose::STANDARD.encode(signing.public_key());
 
     // Unix-seconds clock. `as i64` is safe well past year 2200.
     let now = std::time::SystemTime::now()
@@ -137,7 +137,7 @@ pub fn mint(vm_session_id: Uuid, exp_secs: u64, sub: Option<Uuid>) -> Result<Min
 
     // Sign the ASCII signing input; append .signature (base64url, no pad).
     let sig = signing.sign(signing_input.as_bytes());
-    let token = format!("{signing_input}.{}", b64url(&sig.to_bytes()));
+    let token = format!("{signing_input}.{}", b64url(sig.as_ref()));
 
     Ok(MintedViewerToken {
         token,
@@ -151,7 +151,7 @@ pub fn mint(vm_session_id: Uuid, exp_secs: u64, sub: Option<Uuid>) -> Result<Min
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use ring::signature::{UnparsedPublicKey, ED25519};
     use serde_json::Value;
 
     fn decode_b64url(s: &str) -> Vec<u8> {
@@ -202,12 +202,10 @@ mod tests {
             .decode(&minted.public_key_b64)
             .expect("public key is standard base64");
         assert_eq!(pub_raw.len(), 32, "raw ed25519 public key is 32 bytes");
-        let vk = VerifyingKey::from_bytes(&pub_raw.clone().try_into().unwrap())
-            .expect("valid verifying key");
+        let vk = UnparsedPublicKey::new(&ED25519, pub_raw);
         let signing_input = format!("{}.{}", parts[0], parts[1]);
         let sig_bytes = decode_b64url(parts[2]);
-        let sig = Signature::from_slice(&sig_bytes).expect("64-byte signature");
-        vk.verify(signing_input.as_bytes(), &sig)
+        vk.verify(signing_input.as_bytes(), &sig_bytes)
             .expect("signature must verify against the emitted public key");
     }
 
@@ -220,8 +218,8 @@ mod tests {
         let pub_raw = base64::engine::general_purpose::STANDARD
             .decode(&minted.public_key_b64)
             .unwrap();
-        let vk = VerifyingKey::from_bytes(&pub_raw.try_into().unwrap()).unwrap();
-        let sig = Signature::from_slice(&decode_b64url(parts[2])).unwrap();
+        let vk = UnparsedPublicKey::new(&ED25519, pub_raw);
+        let sig = decode_b64url(parts[2]);
         // Flip the signing input: a different vm_session_id payload.
         let forged = format!("{}.{}", parts[0], b64url(b"{\"vm_session_id\":\"other\"}"));
         assert!(

@@ -7,9 +7,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev \
       libvulkan-dev libxkbcommon-dev pkg-config build-essential clang libclang-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY Cargo.toml rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
-RUN cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+RUN cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
 
 FROM debian:trixie-slim
 WORKDIR /app

@@ -40,6 +40,8 @@ const EXPECTED_VERBS: &[&str] = &[
     "viewer start",
     "viewer stop",
     "viewer status",
+    "accessibility",
+    "browser",
 ];
 
 /// Verbs that MUST NOT be exposed as MCP tools.

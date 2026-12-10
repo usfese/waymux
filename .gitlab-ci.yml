@@ -52,6 +52,7 @@ variables:
     - changes:
         - 'crates/**/*'
         - 'Cargo.toml'
+        - 'Cargo.lock'
         - 'rust-toolchain.toml'
         - 'deny.toml'
         - 'tests/**/*'
@@ -69,6 +70,7 @@ variables:
     - changes:
         - 'crates/**/*'
         - 'Cargo.toml'
+        - 'Cargo.lock'
         - 'rust-toolchain.toml'
         - 'deny.toml'
         - 'tests/**/*'
@@ -101,7 +103,7 @@ clippy:
   <<: [*rust-deps, *code-changes]
   script:
     - rustup component add clippy
-    - cargo clippy --workspace --all-targets -- -D warnings
+    - cargo clippy --locked --workspace --all-targets -- -D warnings
 
 test:
   stage: check
@@ -117,7 +119,7 @@ test:
     # 30s+ with zero events, different victim tests each run). Serialize.
     RUST_TEST_THREADS: "1"
   script:
-    - cargo test --workspace --all-targets --no-fail-fast
+    - cargo test --locked --workspace --all-targets --no-fail-fast
 
 # Software-only embedded-app e2e: drives Chromium and a KDE app as direct
 # Wayland clients under llvmpipe (no GPU, no /dev/dri), then asserts non-blank
@@ -140,15 +142,17 @@ embedded-e2e:
       libvulkan-dev libxkbcommon-dev pkg-config build-essential clang libclang-dev
       libgl1-mesa-dri libegl-mesa0 libegl1 libgles2
       ffmpeg python3 dbus procps fonts-dejavu-core
-      chromium kwrite foot qt6-wayland
+      chromium kwrite foot qt6-wayland python3-gi gir1.2-gtk-3.0 at-spi2-core
   script:
-    - cargo build -p waymux-cli -p waymux-daemon -p waymux-session
+    - cargo build --locked -p waymux-cli -p waymux-daemon -p waymux-session -p waymux-mcp
     - >
       WAYMUX_E2E_NO_BUILD=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
       dbus-run-session -- bash tests/e2e/run-e2e-embedded.sh
+    - >
+      WAYMUX_BINDIR=target/debug LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+      bash tests/e2e/run-e2e-accessibility.sh
 
-# MSRV gate: the publishable lib + binaries must build on 1.88. No
-# --all-targets (that pulls dev-deps needing a newer Rust); tests run on 1.94.
+# MSRV gate: build the shipped libraries and binaries with Rust 1.88.
 msrv-build:
   stage: check
   # trixie (ffmpeg 7): bookworm's 5.1 cannot compile the session crate's Vulkan
@@ -156,7 +160,7 @@ msrv-build:
   image: rust:1.88-trixie
   <<: [*rust-deps, *code-changes]
   script:
-    - cargo build --workspace
+    - cargo build --locked --workspace
 
 deny:
   stage: check
@@ -164,7 +168,7 @@ deny:
   <<: *code-changes
   script:
     - cargo install cargo-deny --locked
-    - cargo deny check
+    - cargo deny --locked --all-features check
 
 # waymux-protocol and waymux-mux-mkv are the publishable libs (leaf/near-leaf,
 # resolve against crates.io under --dry-run).
@@ -217,7 +221,7 @@ kde-app-demo:
       libgl1-mesa-dri libegl-mesa0 libegl1 libgles2
       ffmpeg python3 dbus procps fonts-dejavu-core kwrite qt6-wayland
   script:
-    - cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+    - cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
     - >
       WAYMUX_BINDIR=target/release ARTIFACT_DIR=artifacts
       dbus-run-session -- bash tests/e2e/demo-kde-app.sh
@@ -248,7 +252,7 @@ plasma-demo:
     # container runner; strip it (not needed under software rendering).
     - setcap -r /usr/bin/kwin_wayland || true
   script:
-    - cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+    - cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
     - >
       WAYMUX_BINDIR=target/release ARTIFACT_DIR=artifacts
       dbus-run-session -- bash tests/e2e/demo-plasma.sh
@@ -273,7 +277,7 @@ benchmark:
       libgl1-mesa-dri libegl-mesa0 libegl1 libgles2
       ffmpeg python3 dbus procps fonts-dejavu-core chromium kwrite qt6-wayland
   script:
-    - cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+    - cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
     - >
       WAYMUX_BINDIR=target/release ARTIFACT_DIR=artifacts RECORD_SECS=5
       dbus-run-session -- bash tests/e2e/ci-bench.sh

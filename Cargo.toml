@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/waymux-protocol",
     # "crates/waymux-core",   # uncomment when Phase 1 authors waymux-core
@@ -36,6 +36,7 @@ anyhow = "1"
 thiserror = "1"
 
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 lto = "thin"

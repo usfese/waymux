@@ -86,6 +86,8 @@ fn stringify_scalar(p: &Param, v: &Value) -> Result<String, String> {
             other if p.ty == ParamType::JsonStringT => Ok(other.to_string()),
             _ => Err(format!("argument `{}` must be a string", p.name)),
         },
+        ParamType::JsonObjectT if v.is_object() => Ok(v.to_string()),
+        ParamType::JsonObjectT => Err(format!("argument `{}` must be an object", p.name)),
         ParamType::IntegerT => match v {
             Value::Number(n) if n.is_i64() || n.is_u64() => Ok(n.to_string()),
             _ => Err(format!("argument `{}` must be an integer", p.name)),
@@ -220,9 +222,8 @@ fn inject_required_placeholders(spec: &ToolSpec, args: &mut Map<String, Value>) 
 ///   `{ "ok": false, "error": {code,message} }` -> error outcome carrying the
 ///                                                  code + message
 ///
-/// For `screenshot`/`screenshot-desktop` success, `data.png_b64` is surfaced as
-/// an MCP image content block (the structured data is still attached, with the
-/// large b64 string elided from the text summary).
+/// Screenshot results surface `data.png_b64` as an MCP image block. The
+/// structured data is preserved, but base64 is absent from the text summary.
 pub fn map_envelope(spec: &ToolSpec, stdout: &str) -> ToolOutcome {
     let env: Value = match serde_json::from_str(stdout.trim()) {
         Ok(v) => v,
@@ -261,15 +262,17 @@ pub fn map_envelope(spec: &ToolSpec, stdout: &str) -> ToolOutcome {
 
 /// Map a success envelope's `data` to content blocks + structured content.
 fn map_success(spec: &ToolSpec, data: Value) -> ToolOutcome {
-    let is_screenshot = matches!(spec.verb, "screenshot" | "screenshot-desktop");
+    let is_screenshot = matches!(spec.verb, "screenshot" | "screenshot-desktop" | "browser");
     if is_screenshot {
         if let Some(b64) = data.get("png_b64").and_then(Value::as_str) {
             // Image block + a small structured summary (without the huge b64
             // blob in the text). The full data (including png_b64) is kept as
             // structured content for clients that want it.
-            let w = data.get("width").cloned().unwrap_or(Value::Null);
-            let h = data.get("height").cloned().unwrap_or(Value::Null);
-            let summary = format!("screenshot {w}x{h} PNG ({} base64 bytes)", b64.len());
+            let resolution = data.get("width").zip(data.get("height"));
+            let summary = match resolution {
+                Some((w, h)) => format!("screenshot {w}x{h} PNG ({} base64 bytes)", b64.len()),
+                None => format!("screenshot PNG ({} base64 bytes)", b64.len()),
+            };
             return ToolOutcome::ok(vec![image_block(b64), text_block(summary)], Some(data));
         }
     }

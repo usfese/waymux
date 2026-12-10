@@ -32,6 +32,8 @@ use waymux_protocol::{
     SessionCtlRecordStarted, ViewerStarted, ViewerStatusResponse, WindowInfo,
 };
 
+mod automation;
+
 // ─── JSON envelope ──────────────────────────────────────────────────────────
 //
 // When `--json` is set, every non-streaming verb emits a single uniform
@@ -185,6 +187,8 @@ fn verb_name(cmd: &Cmd) -> &'static str {
         Cmd::Inject { .. } => "inject",
         Cmd::Spawn { .. } => "spawn",
         Cmd::Windows { .. } => "windows",
+        Cmd::Accessibility(_) => "accessibility",
+        Cmd::Browser(_) => "browser",
         Cmd::Tag { .. } => "tag",
         Cmd::Resize { .. } => "resize",
         Cmd::Screenshot { .. } => "screenshot",
@@ -422,6 +426,10 @@ enum Cmd {
         #[command(subcommand)]
         sub: ViewerSub,
     },
+    /// Inspect or operate native controls through a private AT-SPI bus.
+    Accessibility(AutomationArgs),
+    /// Inspect or operate a Waymux-owned Chromium browser via CDP.
+    Browser(AutomationArgs),
     /// Authenticate against a hosted `waymux-api` endpoint and persist the
     /// credentials.
     Login {
@@ -699,6 +707,18 @@ fn validate_recording_path(path: &std::path::Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[derive(Debug, clap::Args)]
+struct AutomationArgs {
+    /// Waymux session name.
+    name: String,
+    /// Operation as a JSON object tagged by `kind` (see README).
+    #[arg(long)]
+    op: String,
+    /// Write before/after evidence to a new, private, absolute directory.
+    #[arg(long)]
+    trace_dir: Option<PathBuf>,
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1225,9 +1245,23 @@ fn print_windows(windows: &[WindowInfo]) {
 /// success envelope on stdout (streaming verbs stay newline-delimited JSON).
 async fn run_local_only(cmd: Cmd, socket: &std::path::Path, json: bool) -> Result<()> {
     let mut conn = Connection::connect(socket).await?;
-    conn.hello().await?;
+    let hello = conn.hello().await?;
+    let verb = verb_name(&cmd);
 
     match cmd {
+        Cmd::Accessibility(args) | Cmd::Browser(args) => {
+            if !hello.capabilities.iter().any(|cap| cap == verb) {
+                bail!("NotImplemented: this daemon does not support {verb}");
+            }
+            let command = automation::Command::parse(verb, &args.op)?;
+            let data =
+                automation::run(&mut conn, args.name, command, args.trace_dir.as_deref()).await?;
+            if json {
+                print_success(verb, data);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            }
+        }
         Cmd::Spawn {
             name,
             compositor,

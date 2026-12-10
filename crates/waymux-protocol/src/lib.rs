@@ -12,8 +12,12 @@
 //! with their own transports (tokio for the daemon, a sync socket for tests,
 //! a pure-Python implementation for the SDK).
 
+mod automation;
 mod codec;
 mod messages;
 
+pub use automation::{
+    AccessNode, AccessOperation, AccessResult, AccessStep, BrowserOperation, ElementSelector,
+};
 pub use codec::{decode_frame, encode_frame, DecodeError, EncodeError, MAX_FRAME_SIZE};
 pub use messages::*;

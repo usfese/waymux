@@ -24,6 +24,8 @@ use waymux_protocol::{
     decode_frame, encode_frame, CreateSessionResult, Event, EventBody, SessionCtlMethod,
     SessionCtlRecordStarted, SessionCtlRequest, SessionCtlResponse, SessionInfo,
 };
+#[cfg(target_os = "linux")]
+use waymux_protocol::{AccessOperation, AccessResult, BrowserOperation};
 
 #[cfg(feature = "metering")]
 use crate::usage_events::{self, UsageEvent, UsageEventSink};
@@ -87,6 +89,13 @@ struct SessionEntry {
     /// I/O error so the next call reconnects rather than wedging on a
     /// dead socket. Drops naturally with the `SessionEntry` on destroy.
     control_conn: Arc<Mutex<Option<UnixStream>>>,
+    #[cfg(target_os = "linux")]
+    accessibility: Arc<Mutex<Option<crate::accessibility::Bus>>>,
+    #[cfg(target_os = "linux")]
+    browser: Arc<Mutex<Option<crate::browser::Browser>>>,
+    /// Dropping the entry cancels in-flight automation before its state is released.
+    #[cfg(target_os = "linux")]
+    automation_lifetime: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Clone)]
@@ -532,6 +541,12 @@ impl Registry {
                     api_key_id,
                     log_history: log_history.clone(),
                     control_conn: Arc::new(Mutex::new(None)),
+                    #[cfg(target_os = "linux")]
+                    accessibility: Arc::new(Mutex::new(None)),
+                    #[cfg(target_os = "linux")]
+                    browser: Arc::new(Mutex::new(None)),
+                    #[cfg(target_os = "linux")]
+                    automation_lifetime: tokio::sync::watch::Sender::new(()),
                 },
             );
 
@@ -711,26 +726,16 @@ impl Registry {
             bail!(SpawnError::ArgvTooLarge);
         }
 
-        let (inner_dir, wayland_display) = {
-            let sessions = self.inner.sessions.lock().await;
-            let s = sessions
-                .get(session_name)
-                .ok_or_else(|| anyhow!(SpawnError::SessionNotFound))?;
-            let dir = s
-                .meta
-                .inner_socket
-                .parent()
-                .ok_or_else(|| anyhow!("inner socket has no parent"))?
-                .to_path_buf();
-            let display = s
-                .meta
-                .inner_socket
-                .file_name()
-                .ok_or_else(|| anyhow!("inner socket has no file name"))?
-                .to_string_lossy()
-                .into_owned();
-            (dir, display)
-        };
+        let sessions = self.inner.sessions.lock().await;
+        let entry = sessions
+            .get(session_name)
+            .ok_or(SpawnError::SessionNotFound)?;
+        let (inner_dir, wayland_display) = socket_parts(&entry.meta.inner_socket)?;
+        let wayland_display = wayland_display.to_owned();
+        let session_identity = entry.control_conn.clone();
+        #[cfg(target_os = "linux")]
+        let access = entry.accessibility.clone();
+        drop(sessions);
 
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
@@ -738,27 +743,7 @@ impl Registry {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
-        // Audit C7: don't leak daemon secrets (DATABASE_URL, JWT secret,
-        // STRIPE_SECRET_KEY, etc.) into customer-supplied argv. env_clear
-        // gives us a clean slate; we re-add only what a Wayland client
-        // legitimately needs.
-        cmd.env_clear();
-        for key in &[
-            "PATH",
-            "HOME",
-            "USER",
-            "LANG",
-            "LC_ALL",
-            "FONTCONFIG_PATH",
-            "XDG_DATA_DIRS",
-        ] {
-            if let Ok(v) = std::env::var(key) {
-                cmd.env(key, v);
-            }
-        }
-        cmd.env("XDG_RUNTIME_DIR", &inner_dir);
-        cmd.env("WAYLAND_DISPLAY", &wayland_display);
-        cmd.env("XDG_SESSION_TYPE", "wayland");
+        client_environment(&mut cmd, &inner_dir, &wayland_display);
         cmd.env("MOZ_ENABLE_WAYLAND", "1"); // Firefox ≤ 121 explicit opt-in
                                             // waymux captures and streams the session, so spawned clients must hand
                                             // out an encoder-importable dmabuf. AMD's DCC tiling produces modifiers
@@ -774,17 +759,24 @@ impl Registry {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().with_context(|| format!("spawn {}", argv[0]))?;
-        let pid = child.id().map(|p| p as i32).unwrap_or(-1);
-        info!(session = %session_name, pid, argv = ?argv, "spawned client");
+        #[cfg(target_os = "linux")]
+        let access = access.lock().await;
+        #[cfg(target_os = "linux")]
+        if let Some(bus) = access.as_ref() {
+            bus.configure_client(&mut cmd);
+        }
 
-        // Record this child so destroy() can SIGTERM it, and join the
-        // session cgroup if one is active so memory accounting aggregates.
-        // Also grab the per-session log_history Arc to hand to the drainers
-        // (audit H11 — drainers no longer touch a global lock).
-        let log_history = if pid > 0 {
+        // Spawn and record the PID before destroy can remove this entry. Identity
+        // rejects a session recreated with the same name while spawn was queued.
+        let (mut child, pid, log_history) = {
             let mut sessions = self.inner.sessions.lock().await;
-            sessions.get_mut(session_name).map(|entry| {
+            let entry = sessions
+                .get_mut(session_name)
+                .filter(|entry| Arc::ptr_eq(&entry.control_conn, &session_identity))
+                .ok_or(SpawnError::SessionNotFound)?;
+            let child = cmd.spawn().with_context(|| format!("spawn {}", argv[0]))?;
+            let pid = child.id().map_or(-1, |pid| pid as i32);
+            if pid > 0 {
                 entry.child_pids.push(pid as u32);
                 if compositor {
                     entry.compositor_pid = Some(pid as u32);
@@ -792,38 +784,32 @@ impl Registry {
                 if let Some(cg) = entry.cgroup.as_ref() {
                     cg.add_pid(pid as u32);
                 }
-                entry.log_history.clone()
-            })
-        } else {
-            self.inner
-                .sessions
-                .lock()
-                .await
-                .get(session_name)
-                .map(|e| e.log_history.clone())
+            }
+            (child, pid, entry.log_history.clone())
         };
+        #[cfg(target_os = "linux")]
+        drop(access);
+        info!(session = %session_name, pid, argv = ?argv, "spawned client");
 
         // Forward stdout/stderr into the session log ring so `waymux logs`
         // shows output from spawned clients (e.g. Firefox crash messages).
-        if let Some(log_history) = log_history {
-            if let Some(stdout) = child.stdout.take() {
-                spawn_log_drainer(
-                    self.inner.events_tx.clone(),
-                    log_history.clone(),
-                    session_name.to_string(),
-                    "stdout",
-                    stdout,
-                );
-            }
-            if let Some(stderr) = child.stderr.take() {
-                spawn_log_drainer(
-                    self.inner.events_tx.clone(),
-                    log_history,
-                    session_name.to_string(),
-                    "stderr",
-                    stderr,
-                );
-            }
+        if let Some(stdout) = child.stdout.take() {
+            spawn_log_drainer(
+                self.inner.events_tx.clone(),
+                log_history.clone(),
+                session_name.to_string(),
+                "stdout",
+                stdout,
+            );
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_log_drainer(
+                self.inner.events_tx.clone(),
+                log_history,
+                session_name.to_string(),
+                "stderr",
+                stderr,
+            );
         }
 
         let inner3 = self.inner.clone();
@@ -834,7 +820,10 @@ impl Registry {
             // Prune the exited PID and learn whether this was the compositor.
             let was_compositor = if pid > 0 {
                 let mut sessions = inner3.sessions.lock().await;
-                if let Some(entry) = sessions.get_mut(&session_name_owned) {
+                if let Some(entry) = sessions
+                    .get_mut(&session_name_owned)
+                    .filter(|entry| Arc::ptr_eq(&entry.control_conn, &session_identity))
+                {
                     entry.child_pids.retain(|&p| p != pid as u32);
                     if entry.compositor_pid == Some(pid as u32) {
                         entry.compositor_pid = None;
@@ -863,6 +852,93 @@ impl Registry {
         });
 
         Ok(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn accessibility(
+        &self,
+        name: &str,
+        operation: AccessOperation,
+    ) -> Result<AccessResult> {
+        use crate::accessibility::Bus;
+
+        let (mut lifetime, slot, socket) = {
+            let sessions = self.inner.sessions.lock().await;
+            let entry = sessions.get(name).ok_or(SessionControlError::NotFound)?;
+            (
+                entry.automation_lifetime.subscribe(),
+                entry.accessibility.clone(),
+                entry.meta.inner_socket.clone(),
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = lifetime.changed() => bail!(SessionControlError::NotFound),
+            result = tokio::time::timeout(Duration::from_secs(25), async {
+                let mut slot = slot.lock().await;
+                let window_id = match &operation {
+                    AccessOperation::Enable => {
+                        if slot.is_none() {
+                            let (dir, display) = socket_parts(&socket)?;
+                            *slot = Some(Bus::start(&dir, display).await?);
+                        }
+                        return Ok(AccessResult { nodes: Vec::new(), truncated: false });
+                    }
+                    AccessOperation::Snapshot { window_id }
+                    | AccessOperation::Run { window_id, .. } => *window_id,
+                };
+                let bus = slot.as_ref().context("accessibility is not enabled for this session")?;
+                let windows = self.list_windows(name).await?;
+                let window = windows.iter().find(|window| window.id == window_id)
+                    .with_context(|| format!("window {window_id} not found in session"))?;
+                let mut multiple = false;
+                for other in &windows {
+                    if other.id != window_id && other.pid == window.pid {
+                        anyhow::ensure!(
+                            other.title != window.title,
+                            "ambiguous compositor window title for window {window_id}"
+                        );
+                        multiple = true;
+                    }
+                }
+                let steps = match &operation {
+                    AccessOperation::Run { steps, .. } => Some(steps.as_slice()),
+                    _ => None,
+                };
+                crate::accessibility::run(bus, window, multiple, steps).await
+            }) => result.context("accessibility operation timed out")?,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn browser(
+        &self,
+        name: &str,
+        operation: BrowserOperation,
+    ) -> Result<serde_json::Value> {
+        let (mut lifetime, slot, inner_socket) = {
+            let sessions = self.inner.sessions.lock().await;
+            let entry = sessions.get(name).ok_or(SessionControlError::NotFound)?;
+            (
+                entry.automation_lifetime.subscribe(),
+                entry.browser.clone(),
+                entry.meta.inner_socket.clone(),
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = lifetime.changed() => bail!(SessionControlError::NotFound),
+            result = async {
+                let mut slot = slot.lock().await;
+                let inner_socket = std::path::absolute(inner_socket)?;
+                tokio::time::timeout(
+                    Duration::from_secs(40),
+                    crate::browser::execute(&mut slot, &inner_socket, operation),
+                )
+                .await
+                .context("browser operation timed out")?
+            } => result,
+        }
     }
 
     // Retained for the (future) attach path.
@@ -1381,6 +1457,40 @@ impl Registry {
         store.insert((name.to_string(), window_id), tags);
         Ok(())
     }
+}
+
+fn socket_parts(socket: &std::path::Path) -> Result<(PathBuf, &std::ffi::OsStr)> {
+    let parent = socket.parent().context("inner socket has no parent")?;
+    let display = socket
+        .file_name()
+        .context("inner socket has no file name")?;
+    Ok((std::path::absolute(parent)?, display))
+}
+
+pub(crate) fn client_environment(
+    cmd: &mut Command,
+    runtime_dir: &std::path::Path,
+    display: &std::ffi::OsStr,
+) {
+    // Never pass daemon secrets or host desktop addresses to session processes.
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "FONTCONFIG_PATH",
+        "XDG_DATA_DIRS",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("WAYLAND_DISPLAY", display)
+        .env("XDG_SESSION_TYPE", "wayland");
 }
 
 async fn session_supervisor(

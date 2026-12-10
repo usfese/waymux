@@ -163,8 +163,8 @@ pub struct ViewportData {
 /// Per-surface user data.
 pub struct SurfaceData {
     pub xdg_toplevel_id: Mutex<Option<u32>>,
-    /// Buffer pending until the next commit.
-    pub pending_buffer: Mutex<Option<WlBuffer>>,
+    /// Pending attachment, including an explicit null buffer (detach).
+    pending_buffer: Mutex<Option<Option<WlBuffer>>>,
     /// Most-recently-committed buffer.
     pub current_buffer: Mutex<Option<WlBuffer>>,
     /// Subsurfaces attached to this surface, in stack order (bottom-to-top
@@ -822,6 +822,10 @@ impl Dispatch<WlCompositor, ()> for Compositor {
     }
 }
 
+fn is_dmabuf(buffer: &WlBuffer) -> bool {
+    matches!(buffer.data::<BufferKind>(), Some(BufferKind::Dmabuf(_)))
+}
+
 impl Dispatch<WlSurface, SurfaceData> for Compositor {
     fn request(
         state: &mut Self,
@@ -834,7 +838,7 @@ impl Dispatch<WlSurface, SurfaceData> for Compositor {
     ) {
         match request {
             wl_surface::Request::Attach { buffer, .. } => {
-                *data.pending_buffer.lock().unwrap() = buffer;
+                *data.pending_buffer.lock().unwrap() = Some(buffer);
             }
             wl_surface::Request::Commit => {
                 // ── Explicit-sync (wp_linux_drm_syncobj_v1) ──────────────
@@ -878,80 +882,32 @@ impl Dispatch<WlSurface, SurfaceData> for Compositor {
                     }
                 }
 
-                // Promote pending → current. Release the PREVIOUS current
-                // (if any) so the client can reuse that slot. HOLD the
-                // just-accepted buffer as current until a subsequent
-                // commit replaces it — this matches the "normal" Wayland
-                // double-buffering contract.
-                //
-                // Earlier versions released the new buffer immediately
-                // too, which is protocol-legal but trips GTK/cairo's
-                // ref-count assertions: firefox's GDK saw a release on
-                // the buffer that backed its still-staged cairo surface.
-                // Foot / simple shm clients don't notice the difference.
-                let mut pending = data.pending_buffer.lock().unwrap();
-                let mut current = data.current_buffer.lock().unwrap();
-                let new_buf = pending.take();
-                let _has_new_buffer = new_buf.is_some();
-                // Stash the cur-release work so we can run it AFTER the
-                // commit-driven recording tap. In headless mode with no
-                // outer consumer, the cur-release path immediately fires
-                // wl_buffer.release on this just-attached buffer — chromium
-                // is then free to start writing the next frame to it.
-                // Running the recording tap (which mmaps the dmabuf for
-                // CPU readback in some codecs) AFTER that release races
-                // chromium's next render: torn-frame chroma artifacts
-                // visible as diagonal stripes through the recording.
-                // Defer the release until after the tap so the eager
-                // mmap+memcpy completes against a stable buffer.
-                let mut pending_cur_release: Option<(WlBuffer, bool)> = None;
-                if let Some(nb) = new_buf {
-                    if let Some(prev) = current.replace(nb) {
-                        // For SHM/SinglePixel: release immediately (CPU memory,
-                        // no GPU race). For dmabuf: do NOT release — prev was
-                        // already queued for deferred release when it was
-                        // first committed as cur. Releasing again here would
-                        // hand the GEM buffer back to KWin before niri has
-                        // finished reading it, causing the skybox-flash race.
-                        let is_dmabuf = prev
-                            .data::<BufferKind>()
-                            .map(|k| matches!(k, BufferKind::Dmabuf(_)))
-                            .unwrap_or(false);
-                        if !is_dmabuf {
+                // Retain the committed CPU buffer for screenshot/recording
+                // reads and release it once it is replaced, detached, or
+                // destroyed. Releasing both at commit and at replacement
+                // lets clients reuse a still-current buffer and releases it
+                // twice. DMA-BUFs have their own encoder/outer-view fencing.
+                let attachment = data.pending_buffer.lock().unwrap().take();
+                let mut tap_release = None;
+                if let Some(next) = attachment {
+                    let mut current = data.current_buffer.lock().unwrap();
+                    let previous = std::mem::replace(&mut *current, next);
+                    if let Some(prev) = previous {
+                        if current.as_ref() != Some(&prev) && !is_dmabuf(&prev) {
                             state.state.release_inner_buffer(&prev);
                         }
                     }
-                    // For dmabuf: defer release until outer_view has forwarded
-                    // this buffer to niri AND niri has released it. outer_view
-                    // calls take_pending_releases() and fires them on niri's
-                    // wl_buffer.release event. For SHM/other: release now.
-                    //
-                    // Headless (no outer_view): no consumer chain exists, so
-                    // deferring would let the queue grow unbounded and exhaust
-                    // KWin's GBM pool — release after the recording tap.
-                    if let Some(cur) = current.as_ref() {
-                        let is_dmabuf = cur
-                            .data::<BufferKind>()
-                            .map(|k| matches!(k, BufferKind::Dmabuf(_)))
-                            .unwrap_or(false);
-                        // Attach the release-syncobj point to this buffer
-                        // (if any) BEFORE deferred-release queues it, so
-                        // the release path always finds it.
+                    if let Some(cur) = current.as_ref().filter(|buffer| is_dmabuf(buffer)) {
                         if let Some((_, Some(release_pt))) = pending_sync {
                             state.state.note_buffer_release_point(cur, release_pt);
                         }
-                        if is_dmabuf && state.state.is_attached() {
+                        if state.state.is_attached() {
                             state.state.queue_deferred_release(cur.clone());
                         } else {
-                            // Defer the release until AFTER the recording
-                            // tap so the mmap+memcpy doesn't race chromium's
-                            // next render into the same buffer.
-                            pending_cur_release = Some((cur.clone(), is_dmabuf));
+                            tap_release = Some(cur.clone());
                         }
                     }
                 }
-                drop(pending);
-                drop(current);
                 // Fix C — commit-driven recording tap. Runs after the
                 // buffer has been promoted to current, before frame
                 // callbacks fire. Synchronous capture: if recording is
@@ -987,10 +943,9 @@ impl Dispatch<WlSurface, SurfaceData> for Compositor {
                 state
                     .state
                     .maybe_tap_for_recording(surface_resource, acquire_signaled);
-                // Now safe to fire the deferred wl_buffer.release for cur:
-                // the recording tap has already done its mmap+memcpy
-                // against the just-attached buffer.
-                if let Some((cur_buf, _is_dmabuf)) = pending_cur_release.take() {
+                // In headless mode the synchronous tap reads the DMA-BUF
+                // before handing it back to the producer.
+                if let Some(cur_buf) = tap_release {
                     state.state.release_inner_buffer(&cur_buf);
                 }
                 // If this commit is for the current cursor surface, refresh the
@@ -1101,6 +1056,14 @@ impl Dispatch<WlSurface, SurfaceData> for Compositor {
                 state.state.queue_frame_callback(cb);
             }
             _ => {}
+        }
+    }
+
+    fn destroyed(state: &mut Self, _client: ClientId, _surface: &WlSurface, data: &SurfaceData) {
+        if let Some(buffer) = data.current_buffer.lock().unwrap().take() {
+            if !is_dmabuf(&buffer) {
+                state.state.release_inner_buffer(&buffer);
+            }
         }
     }
 }

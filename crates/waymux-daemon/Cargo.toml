@@ -23,19 +23,20 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 async-trait = "0.1"
 libc = "0.2"
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "serde-well-known"], optional = true }
-uuid = { version = "1", features = ["v4"], optional = true }
+uuid = { workspace = true, optional = true }
+tempfile = "3"
 
-# The `metering` feature is off by default. It compiles a usage-events
-# JSONL + api_key_id pipeline and its deps (time, uuid, serde_json).
-# Default builds omit it entirely.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.12", default-features = false, features = ["tokio"] }
+
+# The usage-event sink is left out of the default build.
 [features]
 default = []
-metering = ["dep:serde_json", "dep:time", "dep:uuid"]
+metering = ["dep:time", "dep:uuid"]
 
 [dev-dependencies]
-tempfile = "3"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.31", features = ["client"] }
 png = "0.17"

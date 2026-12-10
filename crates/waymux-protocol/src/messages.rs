@@ -13,6 +13,7 @@
 //! enum) lets serde produce clean, unambiguous msgpack and keeps each side's
 //! error paths explicit.
 
+use crate::{AccessOperation, BrowserOperation};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -28,10 +29,9 @@ use std::collections::BTreeMap;
 ///
 /// v3: two additive changes, both protected by
 /// `#[serde(default)]` for back-compat with v2 clients/daemons.
-/// (1) `RequestMethod::InjectSelector` reserves a wire slot for future
-/// semantic (CDP / AT-SPI) targeting. The daemon returns
-/// `ErrorCode::NotImplemented` via the existing catch-all arm; the real
-/// handler is not yet implemented.
+/// (1) `RequestMethod::InjectSelector` reserves a wire slot for a
+/// selector-addressed pointer event. Semantic actions instead use the
+/// separate `Accessibility` and `Browser` methods.
 /// (2) `WindowInfo` gains `content_rect: Option<Rect>` carrying the
 /// `xdg_surface.set_window_geometry` inset stored on SurfaceData. v2 clients
 /// reading a v3 daemon's response ignore the extra field; v3 clients reading
@@ -43,6 +43,9 @@ use std::collections::BTreeMap;
 /// the same `#[serde(default)]` back-compat semantics as InjectPointer.
 /// Touch is routed end to end: the session synthesizes real `wl_touch`
 /// events via `State::inject_touch`.
+///
+/// The local `Accessibility` and `Browser` methods are additive and
+/// advertised by the respective capability strings in `HelloResult`.
 pub const CURRENT_PROTOCOL_VERSION: u32 = 4;
 
 // ─── Request ──────────────────────────────────────────────────────────────
@@ -280,36 +283,32 @@ pub enum RequestMethod {
         name: String,
         ops: Vec<InjectOp>,
     },
-    /// Click/scroll/drag at a target resolved by selector: e.g. a CDP CSS
-    /// selector for Chromium or an AT-SPI role+name for native apps.
-    /// Reserved wire slot (introduced with wire v3); the real handler is
-    /// not yet implemented, so the daemon's catch-all arm returns
-    /// `ErrorCode::NotImplemented`.
-    ///
-    /// Field set mirrors `InjectPointer` minus coordinates (the selector
-    /// supplies the target) and minus axis fields (scroll/drag variants
-    /// may be added later if needed; this starts click-only).
+    /// Reserved for raw selector-addressed pointer events. Daemons return
+    /// `ErrorCode::NotImplemented`. Use `Accessibility` or `Browser` for
+    /// semantic actions, or `InjectPointer` for a raw pointer event.
     InjectSelector {
         /// Session name (matches the `name` field on `InjectPointer`).
         session: String,
-        /// CDP CSS selector (for Chromium content) or AT-SPI role+name
-        /// (for native GTK/Qt apps). Format is selector-engine specific
-        /// and validated by the future handler.
+        /// Selector string reserved for future use.
         selector: String,
         /// Evdev button code (BTN_LEFT=0x110, etc.); same convention as
         /// `InjectPointer::button`.
         button: u32,
-        /// `true` = press, `false` = release. A click-pair helper that
-        /// emits both with the right inter-event delay may be added later;
-        /// until then this is a single half-click event.
+        /// `true` = press, `false` = release.
         pressed: bool,
         /// Optional content-space flag (mirrors `InjectPointer::content`).
-        /// Engine looks up the selector-resolved window's `content_rect`
-        /// and applies the inset before sending the synthetic click. If
-        /// the selector doesn't resolve, the daemon returns
-        /// `NotImplemented` regardless of this field.
         #[serde(default)]
         content: bool,
+    },
+    /// Native AT-SPI automation inside one Waymux session.
+    Accessibility {
+        name: String,
+        op: AccessOperation,
+    },
+    /// Chromium automation via the session's private debugging pipe.
+    Browser {
+        name: String,
+        op: BrowserOperation,
     },
     StreamLogs {
         name: String,

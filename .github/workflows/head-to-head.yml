@@ -31,7 +31,7 @@ jobs:
             libvulkan-dev libxkbcommon-dev pkg-config build-essential clang libclang-dev \
             libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 \
             ffmpeg python3 dbus procps fonts-dejavu-core chromium xvfb
-      - run: cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+      - run: cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
       - name: head-to-head
         env:
           WAYMUX_BINDIR: target/release

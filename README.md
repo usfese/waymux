@@ -120,13 +120,13 @@ Requirements:
 
 ```sh
 # Rust binaries: daemon, session, CLI, attach client.
-cargo build --release
+cargo build --locked --release
 
 # The web viewer (Go). Produces ./waymux-neko-bridge in that directory.
 ( cd crates/waymux-neko-bridge && go build -o waymux-neko-bridge . )
 
 # Tests.
-cargo test
+cargo test --locked
 ```
 
 The release binaries land in `target/release/`: `waymux` (the CLI),
@@ -394,6 +394,62 @@ runs the `waymux` CLI with `--json` through an argument vector (never a shell
 string), so the CLI stays the single source of truth and there is no
 shell-injection surface. Point your MCP client at the built `waymux-mcp` binary
 (set `WAYMUX_BIN` if `waymux` is not on `PATH`).
+
+### Semantic automation (Linux, local sessions)
+
+`accessibility` reads and operates on native controls without coordinate
+guessing. Enable the private AT-SPI bus **before** spawning the app. Install
+`dbus-daemon` and the AT-SPI runtime (`dbus` and `at-spi2-core` on Debian).
+Use `windows` to find the target ID and `snapshot` to see the exact roles and
+names the application exposes:
+
+```sh
+waymux new demo --size 1024x768
+waymux --json accessibility demo --op '{"kind":"enable"}'
+waymux spawn demo -- /path/to/gtk-app
+waymux --json windows demo
+waymux --json accessibility demo --op '{"kind":"snapshot","window_id":1}'
+waymux --json accessibility demo --op '{
+  "kind":"run","window_id":1,"steps":[
+    {"kind":"invoke","target":{"role":"button","name":"Save"}},
+    {"kind":"expect","target":{"role":"label","name":"Saved"},"timeout_ms":2000}
+  ]
+}'
+```
+
+Use `set_text` with `target` and `text` for editable controls, and
+`wait_absent` with `target` and `timeout_ms` to assert disappearance. Steps
+stop at the first failure. Selectors are exact, and an ambiguous match fails
+without falling back to pixels. Custom-drawn controls without an accessibility
+provider still need screenshots and raw input. These operations do not
+discover or interact with applications on the host desktop.
+
+`browser` launches a separate Chromium instance and talks to it through a
+private pipe. Use an absolute path to an installed browser and run as a
+non-root user with Chromium's sandbox available. It never attaches to an
+existing profile, and it does not open a debugging port:
+
+```sh
+waymux --json browser demo --op '{"kind":"start","executable":"/usr/bin/chromium"}'
+waymux --json browser demo --op '{"kind":"new_tab","url":"https://example.org"}'
+# Replace TAB with the new tab's returned ID.
+waymux --json browser demo --op '{"kind":"snapshot","tab":"TAB"}'
+```
+
+Other operations are `tabs`, `navigate`, `screenshot`, `click`, `type`,
+`upload`, `downloads`, `close_tab`, and `stop`. Actions use CSS selectors
+for the selected tab, not coordinates supplied by the caller. `upload`
+takes `paths` to local files; `downloads` reports the browser's private
+download directory. Copy anything you want to keep before stopping the
+browser or removing the session.
+
+Pass `--trace-dir /absolute/path/to/new-dir` to a native `run` or a browser
+`navigate`, `click`, `type`, or `upload` to save before/after state and PNGs
+plus the outcome in `trace.json`. A trace covers one CLI call, so run each
+step separately if you need separate images. Captures may contain private
+application data; traces are opt-in and stored in an owner-only directory.
+MCP exposes the same operations as `waymux_accessibility` and `waymux_browser`,
+with `op` as an object and `trace_dir` as an optional argument.
 
 ## Machine-readable output
 

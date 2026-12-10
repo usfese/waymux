@@ -32,10 +32,7 @@ jobs:
         toolchain: ["1.94"]
         check: [fmt, clippy, test]
         include:
-          # MSRV: verify the publishable library + binaries build on 1.88. This
-          # is a `cargo build --workspace` (no --all-targets), so it excludes
-          # dev-deps: some (e.g. wiremock) require a newer Rust for their own
-          # code, which is irrelevant to the crates' MSRV. Tests run on 1.94.
+          # Test the minimum compiler on shipped libraries and binaries.
           - toolchain: "1.88"
             check: build
     steps:
@@ -78,19 +75,27 @@ jobs:
 
       - name: clippy
         if: matrix.check == 'clippy'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: build
         if: matrix.check == 'build'
-        # No --all-targets: the MSRV gate covers the publishable lib + bins, not
-        # the test/bench targets (which pull dev-deps that need a newer Rust).
-        run: cargo build --workspace
+        run: cargo build --locked --workspace
 
       - name: test
         if: matrix.check == 'test'
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
-        run: cargo test --workspace --all-targets --no-fail-fast
+        run: cargo test --locked --workspace --all-targets --no-fail-fast
+
+      - name: Build and exercise the private browser on the runner VM
+        if: matrix.check == 'test'
+        env:
+          WAYMUX_BINDIR: target/debug
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          cargo build --locked -p waymux-cli -p waymux-daemon -p waymux-session
+          bash tests/e2e/browser-automation.sh
 
   embedded-e2e:
     name: embedded app e2e (software / no GPU)
@@ -114,16 +119,22 @@ jobs:
             libvulkan-dev libxkbcommon-dev pkg-config build-essential clang libclang-dev \
             libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 \
             ffmpeg python3 dbus procps fonts-dejavu-core \
-            chromium kwrite foot qt6-wayland
+            chromium kwrite foot qt6-wayland python3-gi gir1.2-gtk-3.0 at-spi2-core
       - uses: Swatinem/rust-cache@v2
-      - name: Build the daemon + CLI + session binaries
-        run: cargo build -p waymux-cli -p waymux-daemon -p waymux-session
+      - name: Build daemon, CLI, compositor, and MCP binaries
+        run: cargo build --locked -p waymux-cli -p waymux-daemon -p waymux-session -p waymux-mcp
       - name: Run the embedded-app e2e (llvmpipe, no GPU)
         env:
           WAYMUX_E2E_NO_BUILD: "1"
           LIBGL_ALWAYS_SOFTWARE: "1"
           GALLIUM_DRIVER: llvmpipe
         run: dbus-run-session -- bash tests/e2e/run-e2e-embedded.sh
+      - name: Exercise native semantic actions and MCP (no GPU)
+        env:
+          WAYMUX_BINDIR: target/debug
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: bash tests/e2e/run-e2e-accessibility.sh
 
   deny:
     name: cargo deny
@@ -132,6 +143,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          arguments: --locked --all-features
           command: check
 
   publish-dryrun:
@@ -254,7 +266,7 @@ jobs:
             libvulkan-dev libxkbcommon-dev pkg-config build-essential clang libclang-dev \
             libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 \
             ffmpeg python3 dbus procps fonts-dejavu-core kwrite qt6-wayland
-      - run: cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+      - run: cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
       - name: app demo
         env: { WAYMUX_BINDIR: target/release, ARTIFACT_DIR: artifacts }
         run: dbus-run-session -- bash tests/e2e/demo-kde-app.sh
@@ -282,7 +294,7 @@ jobs:
           # KWin's cap_sys_nice file capability makes execve fail with EPERM on a
           # container runner; strip it (not needed under software rendering).
           setcap -r /usr/bin/kwin_wayland || true
-      - run: cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+      - run: cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
       - name: plasma demo (best-effort)
         env: { WAYMUX_BINDIR: target/release, ARTIFACT_DIR: artifacts }
         run: dbus-run-session -- bash tests/e2e/demo-plasma.sh
@@ -305,7 +317,7 @@ jobs:
             libvulkan-dev libxkbcommon-dev pkg-config build-essential clang libclang-dev \
             libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 \
             ffmpeg python3 dbus procps fonts-dejavu-core chromium kwrite qt6-wayland
-      - run: cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+      - run: cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
       - name: benchmark
         env: { WAYMUX_BINDIR: target/release, ARTIFACT_DIR: artifacts, RECORD_SECS: "5" }
         run: dbus-run-session -- bash tests/e2e/ci-bench.sh

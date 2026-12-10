@@ -30,6 +30,10 @@ Validated and in daily use:
   `tag`/`windows --tag` and `record status`/`viewer status` verbs; and an MCP
   server (`waymux-mcp`) that exposes every discrete verb to agents by execing
   the CLI (argv-only, no shell injection).
+- **Semantic automation.** Native AT-SPI controls and a private Chromium
+  instance support structured snapshots and actions from the CLI and MCP.
+  Native batches can check app state; optional traces save before/after
+  screenshots and the structured state.
 - **Headless CI testing, no GPU.** The compositor, capture, screenshot, input
   injection, and FFV1 recording all run on the CPU (Mesa llvmpipe), so the
   embedded-app e2e (`tests/e2e/run-e2e-embedded.sh`) drives Chromium and a KDE

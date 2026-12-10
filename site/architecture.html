@@ -107,7 +107,7 @@
         <h2 id="component-diagram">Component diagram</h2>
         <pre><code>                         +-------------------------------+
                          |          waymux CLI           |
-                         |  (23 subcommands, clap)       |
+                         |   local and remote control    |
                          +---------------+---------------+
                                          |
               Transport trait: LocalTransport | RemoteTransport
@@ -163,7 +163,7 @@
           <code>$XDG_RUNTIME_DIR/waymux.sock</code>, chmod 0600). The CLI connects through a
           <code>Transport</code> trait with two implementations: <code>LocalTransport</code>
           (Unix socket, msgpack-RPC) and <code>RemoteTransport</code> (HTTPS with a Bearer
-          token). Eight of the 23 CLI verbs are transport-routable; the rest are local-only.
+          token). Semantic automation runs only over the local control socket.
         </p>
         <p>
           Every frame is a 4-byte big-endian length prefix followed by a msgpack payload,
@@ -189,7 +189,7 @@
         </p>
         <p>
           The Server's <code>dispatch()</code> is a match over <code>RequestMethod</code>
-          (26 variants) that translates each wire request into a Registry call and maps
+          that translates each wire request into a Registry call and maps
           typed engine errors into stable <code>ErrorCode</code> values
           (<code>E_NOT_FOUND</code>, <code>E_ALREADY_EXISTS</code>,
           <code>E_NOT_IMPLEMENTED</code>, <code>E_BACKPRESSURE</code>,
@@ -423,12 +423,12 @@ docker run --rm waymux-e2e</code></pre>
             <tr>
               <td><code>waymux-cli</code></td>
               <td><code>waymux</code> binary</td>
-              <td>23 subcommands (clap), dispatched through <code>run_with_transport()</code> (8 transport-routable) and <code>run_local_only()</code>. Holds the <code>Transport</code> trait and the credentials loader.</td>
+              <td>Local and remote subcommands for humans and automation. Holds the <code>Transport</code> trait and credential loader.</td>
             </tr>
             <tr>
               <td><code>waymux-protocol</code></td>
               <td>lib (published)</td>
-              <td>Wire contract: <code>RequestMethod</code> (26 variants), <code>Response</code>, <code>EventBody</code> (10 variants), <code>SessionCtlMethod</code>, supporting enums, and <code>encode_frame</code> / <code>decode_frame</code>. Serialization via rmp-serde with named fields and <code>#[serde(default)]</code> throughout.</td>
+              <td>Wire contract: <code>RequestMethod</code>, <code>Response</code>, <code>EventBody</code>, <code>SessionCtlMethod</code>, and input/output types. Serialization uses rmp-serde with named fields.</td>
             </tr>
             <tr>
               <td><code>waymux-daemon</code></td>
@@ -559,10 +559,10 @@ docker run --rm waymux-e2e</code></pre>
           <strong>What is validated vs experimental.</strong> The local control plane,
           session lifecycle, input injection (key/pointer/touch), screenshots, recording,
           and the WebRTC viewer are implemented and exercised by the test suite.
-          <code>InjectSelector</code> is the one reserved protocol slot that currently
-          returns <code>E_NOT_IMPLEMENTED</code>: resolve the target with
-          <code>windows</code> / <code>wait</code> and inject with an explicit
-          <code>window_id</code> instead. Input coordinates are session-space logical pixels
+          <code>InjectSelector</code> is reserved for raw pointer events. Use
+          <code>accessibility</code> or <code>browser</code> for semantic actions,
+          or <code>windows</code> / <code>wait</code> with an explicit
+          <code>window_id</code> for raw input. Input coordinates are session-space logical pixels
           and pass through unchanged at every scale, including <code>scale &gt; 1</code>
           (Wayland fixes pointer and touch coordinates as surface-local logical pixels,
           independent of buffer scale), pinned by a regression test.

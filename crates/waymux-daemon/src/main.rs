@@ -8,7 +8,11 @@ use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 
+#[cfg(target_os = "linux")]
+mod accessibility;
 mod backend;
+#[cfg(target_os = "linux")]
+mod browser;
 mod cgroup;
 mod quota;
 mod registry;

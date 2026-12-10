@@ -25,13 +25,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libvulkan-dev libxkbcommon-dev pkg-config build-essential \
       clang libclang-dev \
     && rm -rf /var/lib/apt/lists/*
-# Only the inputs cargo needs, so doc/CI edits do not bust this layer. No
-# Cargo.lock: the public tree ships without one and resolves fresh in CI.
-COPY Cargo.toml rust-toolchain.toml ./
+# Only the inputs cargo needs, so doc/CI edits do not bust this layer.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
 # Release build: this image is published for adoption, and debug screenshot
 # latency is far worse, so ship the optimized binaries.
-RUN cargo build --release -p waymux-cli -p waymux-daemon -p waymux-session
+RUN cargo build --locked --release -p waymux-cli -p waymux-daemon -p waymux-session
 
 # --- runtime ----------------------------------------------------------------
 FROM debian:trixie-slim

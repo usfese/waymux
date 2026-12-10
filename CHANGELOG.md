@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Native AT-SPI window snapshots, role/name actions, and state assertions
+  inside opt-in Waymux sessions.
+- Browser controls for a separate Chromium profile: tab discovery, page
+  snapshots, DOM-targeted input, uploads, and download tracking.
+- CLI and MCP access to both, with optional before/after state and screenshot
+  evidence for actions.
 - New `--codec x264-lossless` recording codec: RGB-lossless H.264 (libx264rgb,
   `-qp 0 -preset ultrafast`). CPU-encoded like FFV1 but lighter, inherently
   multithreaded, and much smaller files; on a constrained CI runner it roughly
@@ -27,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Workspace builds resolve the same dependencies on Rust 1.88 and newer
+  toolchains. Viewer token minting no longer pulls in the affected
+  `curve25519-dalek` release (RUSTSEC-2026-0620); tokens remain EdDSA.
+- GTK shared-memory surfaces no longer get duplicate buffer releases when
+  drawing a new frame.
 - `record start --codec hevc-vulkan-lossless` now fails fast with a clear error
   when the GPU does not expose Vulkan-video HEVC 4:4:4 (Hi444) encode caps
   (e.g. integrated AMD parts), instead of starting a recording that silently

@@ -7,7 +7,7 @@ waymux is a local-first headless Wayland session manager. A per-user daemon (`wa
 ```
                          +-------------------------------+
                          |          waymux CLI           |
-                         |  (23 subcommands, clap)       |
+                         |   local and remote control    |
                          +---------------+---------------+
                                          |
               Transport trait: LocalTransport | RemoteTransport
@@ -55,11 +55,12 @@ waymux is a local-first headless Wayland session manager. A per-user daemon (`wa
 
 The control plane is the daemon plus its wire protocol.
 
-- **Transport.** The daemon binds a per-user `UnixListener` (default `$XDG_RUNTIME_DIR/waymux.sock`, chmod 0600). The CLI connects through a `Transport` trait with two implementations: `LocalTransport` (Unix socket, msgpack-RPC) and `RemoteTransport` (HTTPS with a Bearer token read from `$XDG_CONFIG_HOME/waymux/credentials.toml`). 8 of the 23 CLI verbs are transport-routable over the remote HTTPS transport (`login` also targets the remote but is handled separately); the rest are local-only.
-- **Framing and negotiation.** Every frame is a 4-byte big-endian length prefix followed by a msgpack payload, capped at a 20 MiB `MAX_FRAME_SIZE`. The first request on a connection must be `Hello`; the daemon accepts any client protocol from 1 through the current version (4) and replies with its version and capabilities (`subscribe`, `spawn`). A non-Hello first request, protocol 0, or a version newer than the daemon's returns `E_PROTO_VERSION`.
+- **Transport.** The daemon binds a per-user `UnixListener` (default `$XDG_RUNTIME_DIR/waymux.sock`, chmod 0600). The CLI connects through `LocalTransport` (Unix socket, MessagePack RPC) or `RemoteTransport` (HTTPS with a bearer token from `$XDG_CONFIG_HOME/waymux/credentials.toml`). Semantic automation and the directly connected compositor controls are local-only.
+- **Framing and negotiation.** Every frame is a 4-byte big-endian length prefix followed by a MessagePack payload, capped at a 20 MiB `MAX_FRAME_SIZE`. The first request must be `Hello`; clients negotiate a protocol version and receive optional capability names, including `accessibility` and `browser` on Linux. New clients do not send those requests to a daemon that has not advertised them.
 - **Registry.** The Registry is the engine. It holds a `HashMap<String, SessionEntry>` of session metadata, supervisor kill channels, child-PID tracking, rolling per-session log history (1024 lines), and a `broadcast` channel that fans events to all subscribers. Its public methods (`create`, `destroy`, `spawn_child`, `session_control`, `list_windows`, `resize`, `screenshot`, `inject_*`, `record_*`, `viewer_*`, `tag_window`, `wait_for_idle`, `attach`, `detach`, `shutdown_all`) are protocol-agnostic.
 - **Backend.** A `SessionBackend` async trait (`create`/`destroy`) abstracts the session-lifecycle path. `LocalBackend` is a thin wrapper over the Registry (subprocess sessions) and is the only implementation; the trait is the seam a future non-local lifecycle target would plug into.
 - **Dispatch.** The Server's `dispatch()` is a match over `RequestMethod` that translates each wire request into a Registry call and maps typed engine errors (`CreateError`, `DestroyError`, `SpawnError`, `SessionControlError`, etc.) into stable `ErrorCode` values (`E_NOT_FOUND`, `E_ALREADY_EXISTS`, `E_NOT_IMPLEMENTED`, `E_BACKPRESSURE`, `E_INTERNAL`, and others).
+- **Semantic automation.** Native access uses a private D-Bus session and AT-SPI tree bound to the compositor's window identity. A separate adapter owns a Chromium child with a fresh profile and CDP over inherited descriptors. Neither adapter attaches to the host desktop. The CLI can save before/after evidence without changing the video recording pipeline.
 
 ## Data plane
 
@@ -80,8 +81,8 @@ Each session is a separate `waymux-session` process that is a full headless Wayl
 
 ## Crate layout
 
-- **waymux-cli.** The `waymux` binary. A clap `Cmd` enum of 23 subcommands dispatched through `run_with_transport()` (8 transport-routable verbs) and `run_local_only()` (the rest). Holds the `Transport` trait and its local/remote implementations and the credentials loader.
-- **waymux-protocol.** The wire contract: `RequestMethod` (26 variants), `Response`, `EventBody` (10 variants), `SessionCtlMethod` (the simpler daemon-to-session control protocol), supporting enums (`ErrorCode`, `RecordingCodec`, `CaptureMode`, `ScreenshotFormat`, `KeyState`, `TouchPhase`), and `encode_frame`/`decode_frame`. Serialization is rmp-serde with named fields and extensive `#[serde(default)]` for forward/backward compatibility. An extensive round-trip test suite pins the wire contract.
+- **waymux-cli.** The `waymux` binary. Handles local-only and transport-routable subcommands, the machine-readable envelope, and optional before/after automation traces.
+- **waymux-protocol.** The wire contract: `RequestMethod`, `Response`, `EventBody`, `SessionCtlMethod`, and the shared operation and result types. Serialization uses rmp-serde with named fields and `#[serde(default)]` for compatible field additions.
 - **waymux-daemon.** `waymuxd`. Contains the Registry engine, the `SessionBackend` trait with `LocalBackend`, the Server (accept loop, per-connection handler, dispatch router, event forwarder, error mapping), and the supporting cgroup/quota/usage-events modules and `main` bootstrap.
 - **waymux-session.** The per-session compositor. Subsystems: compositor (Wayland protocol dispatch, surface and window tracking), state (the thread-safe `Arc<State>` shared between compositor and control), control (the session RPC server), recording and its encoder backends, the attach server and outer-view bridge, and the viewer (encoder thread plus bridge supervision).
 - **waymux-neko-bridge.** A slim-vendored Go WebRTC bridge (derived from neko, Apache-2.0) spawned as a child of a session. Handles Pion WebRTC, WebSocket signaling, Ed25519 viewer-token validation, multi-viewer fan-out, GCC bandwidth feedback, and input translation.
@@ -127,7 +128,9 @@ Each session is a separate `waymux-session` process that is a full headless Wayl
 - **Fail-closed viewer token.** The WebRTC bridge verifies viewer JWTs with an Ed25519 public key only (the control plane holds the private key, so a compromised VM can never forge a token). On a non-loopback bind, a missing public key or an invalid token rejects all viewers; loopback with no key is the developer auth-off path. Tokens require `exp`, an audience containing `viewer`, a UUID subject, and a `vm_session_id` matching the bridge.
 - **Bridge DoS hardening.** The bridge caps concurrent viewers (default 8) and in-flight handshakes per source IP (default 4), returning 503 when exceeded, and uses bounded per-connection send queues with a dedicated writer goroutine so a slow viewer is reaped rather than stalling others.
 
-Validated vs experimental: the local control plane, session lifecycle, input injection (key/pointer/touch), screenshots, recording, and the WebRTC viewer are implemented and exercised. `InjectSelector` is the one reserved protocol slot that currently returns `E_NOT_IMPLEMENTED` (resolve the target with `windows`/`wait` and inject with an explicit `window_id` instead). Coordinate scaling for non-1x outputs is not yet implemented.
+`InjectSelector` remains reserved for raw selector-addressed pointer events. For
+semantic actions use `accessibility` or `browser`; for raw input resolve the
+window with `windows` or `wait` and send an explicit `window_id`.
 
 ## Extension points
 

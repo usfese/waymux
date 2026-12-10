@@ -195,7 +195,14 @@ fn handle_hello_gate(request: &Request, negotiated: &mut bool) -> Response {
                 *negotiated = true;
                 let result = HelloResult {
                     server_protocol: CURRENT_PROTOCOL_VERSION,
-                    capabilities: vec!["subscribe".into(), "spawn".into()],
+                    capabilities: vec![
+                        "subscribe".into(),
+                        "spawn".into(),
+                        #[cfg(target_os = "linux")]
+                        "accessibility".into(),
+                        #[cfg(target_os = "linux")]
+                        "browser".into(),
+                    ],
                 };
                 Response::success(request.id, &result)
                     .unwrap_or_else(|e| internal_err(request.id, e))
@@ -502,10 +509,16 @@ async fn dispatch(
             }
         }
 
-        // Reserved protocol slot with no engine implementation. Not a gap a
-        // caller hits today: the CLI and MCP resolve a target with
-        // `windows`/`wait` and inject with an explicit window_id. Give a
-        // clear, actionable message instead of the generic catch-all.
+        #[cfg(target_os = "linux")]
+        RequestMethod::Accessibility { name, op } => {
+            automation_response(id, registry.accessibility(&name, op).await)
+        }
+        #[cfg(target_os = "linux")]
+        RequestMethod::Browser { name, op } => {
+            automation_response(id, registry.browser(&name, op).await)
+        }
+
+        // A semantic action is not a raw pointer press or release.
         RequestMethod::InjectSelector { .. } => Response::failure(
             id,
             ResponseError::new(
@@ -522,6 +535,24 @@ async fn dispatch(
                 format!("{} not implemented yet", method_name(&other)),
             ),
         ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn automation_response(id: u32, result: anyhow::Result<impl Serialize>) -> Response {
+    match result {
+        Ok(data) => Response::success(id, &data).unwrap_or_else(|err| internal_err(id, err)),
+        Err(err) => {
+            let code = if matches!(
+                err.downcast_ref::<SessionControlError>(),
+                Some(SessionControlError::NotFound)
+            ) {
+                ErrorCode::NotFound
+            } else {
+                ErrorCode::BadRequest
+            };
+            Response::failure(id, ResponseError::new(code, format!("{err:#}")))
+        }
     }
 }
 
@@ -557,10 +588,9 @@ fn method_name(m: &RequestMethod) -> &'static str {
         RequestMethod::InjectKey { .. } => "inject_key",
         RequestMethod::InjectPointer { .. } => "inject_pointer",
         RequestMethod::InjectBatch { .. } => "inject_batch",
-        // Reserved wire slot; handler not yet implemented. Until then the
-        // dispatcher's `other =>` catch-all returns ErrorCode::NotImplemented
-        // via this name.
         RequestMethod::InjectSelector { .. } => "inject_selector",
+        RequestMethod::Accessibility { .. } => "accessibility",
+        RequestMethod::Browser { .. } => "browser",
         // Wired to `registry.inject_touch` above; this entry is kept for the
         // structured-logging method_name fall-through.
         RequestMethod::InjectTouch { .. } => "inject_touch",
