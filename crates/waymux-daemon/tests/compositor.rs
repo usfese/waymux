@@ -3141,6 +3141,14 @@ async fn inject_touch_emits_frame_after_each_event() {
 
     let wayland_sock = d.state_dir.join("tfrm").join("wayland.sock");
     let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct StopClient(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopClient {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    // Stop the blocking client even if an assertion panics.
+    let stop_client = StopClient(stop_flag.clone());
     let log_a = TouchLog::default();
     let client_a = spawn_touch_client(
         wayland_sock.clone(),
@@ -3171,32 +3179,33 @@ async fn inject_touch_emits_frame_after_each_event() {
 
     // Wait for the full sequence to land on the client.
     let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        let a_events = log_a.0.lock().unwrap().clone();
-        let has_down = a_events
+    let events = loop {
+        let events = log_a.0.lock().unwrap().clone();
+        // Up and its Frame are dispatched separately. Reading the log
+        // between those events must not fail this ordering test.
+        let up = events
             .iter()
-            .any(|e| matches!(e, TouchEvent::Down { .. }));
-        let has_motion = a_events
-            .iter()
-            .any(|e| matches!(e, TouchEvent::Motion { .. }));
-        let has_up = a_events.iter().any(|e| matches!(e, TouchEvent::Up { .. }));
-        if has_down && has_motion && has_up {
-            break;
+            .position(|e| matches!(e, TouchEvent::Up { .. }));
+        if up.is_some_and(|index| {
+            events[index + 1..]
+                .iter()
+                .any(|e| matches!(e, TouchEvent::Frame))
+        }) {
+            break events;
         }
         if Instant::now() >= deadline {
             panic!(
-                "touch sequence (Down, Motion, Up) incomplete; A log: {:?}",
-                a_events
+                "touch sequence and final Frame did not arrive; A log: {:?}",
+                events
             );
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    };
 
     // Each touch event must be followed by a Frame marker before the next
     // logical event. Walk the log filtering out wl_touch.cancel (`_ => {}`
     // in the dispatch impl). Expected order: Down, Frame, Motion, Frame,
     // Up, Frame. Any additional inter-event frames are tolerated.
-    let events = log_a.0.lock().unwrap().clone();
     let down_idx = events
         .iter()
         .position(|e| matches!(e, TouchEvent::Down { .. }))
@@ -3232,13 +3241,12 @@ async fn inject_touch_emits_frame_after_each_event() {
         "expected Frame between Motion and Up; got {:?}",
         events
     );
-    let frame_after_up = events[up_idx..]
-        .iter()
-        .any(|e| matches!(e, TouchEvent::Frame));
-    assert!(frame_after_up, "expected Frame after Up; got {:?}", events);
 
-    stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = client_a.await;
+    drop(stop_client);
+    client_a
+        .await
+        .expect("touch client task")
+        .expect("touch client");
 }
 
 #[tokio::test]

@@ -83,8 +83,11 @@ jobs:
 
       - name: test
         if: matrix.check == 'test'
+        timeout-minutes: 10
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
+          # Match GitLab: don't starve a test compositor with parallel peers.
+          RUST_TEST_THREADS: "1"
         run: cargo test --locked --workspace --all-targets --no-fail-fast
 
       - name: Build and exercise the private browser on the runner VM
