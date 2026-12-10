@@ -136,7 +136,7 @@ impl Browser {
             .env("WAYLAND_DISPLAY", inner_socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .process_group(0)
             .kill_on_drop(true);
         for key in ["LANG", "LC_ALL", "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER"] {
