@@ -96,6 +96,7 @@ jobs:
           WAYMUX_BINDIR: target/debug
           # Use the packaged browser, not the sandbox-less Chromium snapshot.
           WAYMUX_CHROMIUM: /usr/bin/google-chrome
+          WAYMUX_E2E_COLD_START: "1"
           LIBGL_ALWAYS_SOFTWARE: "1"
           GALLIUM_DRIVER: llvmpipe
         run: |

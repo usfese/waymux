@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -8,22 +8,69 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::cdp::{Cdp, MouseEvent, Request};
+use super::frames::{Catalog, Frame};
 
 const MAX_SNAPSHOT_NODES: usize = 2_000;
+const MAX_REFERENCE_SNAPSHOTS: usize = 16;
+const STALE_REFERENCE: &str = "stale browser element reference; snapshot the tab again";
 
 pub(super) enum Operation<'a> {
     Navigate(&'a str),
-    Snapshot,
     Screenshot,
-    Click(&'a str),
-    Type {
-        selector: &'a str,
-        text: &'a str,
-    },
-    Upload {
-        selector: &'a str,
-        paths: &'a [String],
-    },
+}
+
+pub(super) enum Action<'a> {
+    Click,
+    Type(&'a str),
+    Upload(&'a [String]),
+}
+
+pub(super) enum TargetElement<'a> {
+    Selector(&'a str),
+    Reference(Element),
+}
+
+pub(super) struct Element {
+    frame: String,
+    loader: String,
+    backend_id: u32,
+}
+
+#[derive(Default)]
+pub(super) struct References {
+    serial: u64,
+    batches: VecDeque<Batch>,
+}
+
+struct Batch {
+    tab: String,
+    frame: String,
+    loader: String,
+    ticket: String,
+    nodes: HashSet<u32>,
+}
+
+impl References {
+    pub(super) fn resolve(&self, tab: &str, reference: &str) -> Result<Element> {
+        let (ticket, backend_id) = reference.rsplit_once(':').context(STALE_REFERENCE)?;
+        let backend_id = backend_id.parse().context(STALE_REFERENCE)?;
+        let batch = self
+            .batches
+            .iter()
+            .find(|batch| {
+                batch.tab == tab && batch.ticket == ticket && batch.nodes.contains(&backend_id)
+            })
+            .context(STALE_REFERENCE)?;
+        Ok(Element {
+            frame: batch.frame.clone(),
+            loader: batch.loader.clone(),
+            backend_id,
+        })
+    }
+
+    pub(super) fn forget_tab(&mut self, tab: &str) {
+        self.batches.retain(|batch| batch.tab != tab);
+    }
 }
 
 pub(super) fn check_url(url: &str) -> Result<()> {
@@ -49,7 +96,6 @@ pub(super) async fn execute(
     let session = Some(session);
     match op {
         Operation::Navigate(url) => {
-            cdp.ack(session, Request::EnablePage).await?;
             cdp.ack(
                 session,
                 Request::SetLifecycleEventsEnabled { enabled: true },
@@ -66,10 +112,6 @@ pub(super) async fn execute(
             }
             Ok(json!({ "tab": tab, "url": url, "download": reply.is_download }))
         }
-        Operation::Snapshot => {
-            let tree: AxTree = cdp.request(session, Request::GetAccessibilityTree).await?;
-            Ok(snapshot(tab, &tree.nodes))
-        }
         Operation::Screenshot => {
             let image: Screenshot = cdp
                 .request(
@@ -83,16 +125,151 @@ pub(super) async fn execute(
                 .await?;
             Ok(json!({ "tab": tab, "png_b64": image.data }))
         }
-        Operation::Click(selector) => {
-            let node_id = find(cdp, session, selector).await?;
-            click(cdp, session, node_id)
+    }
+}
+
+pub(super) async fn read_snapshot(
+    cdp: &mut Cdp,
+    catalog: &Catalog,
+    references: &mut References,
+    tab: &str,
+    frame: Option<&str>,
+) -> Result<Value> {
+    let frame = catalog.select(frame)?;
+    let session = Some(catalog.session(frame));
+    let tree: AxTree = cdp
+        .request(
+            session,
+            Request::GetAccessibilityTree {
+                frame_id: &frame.id,
+            },
+        )
+        .await?;
+    let file_inputs = file_inputs(cdp, catalog, frame).await?;
+    references.serial += 1;
+    let mut batch = Batch {
+        tab: tab.to_owned(),
+        frame: frame.id.clone(),
+        loader: frame.loader_id.clone(),
+        ticket: format!("{}:{}", frame.id, references.serial),
+        nodes: HashSet::new(),
+    };
+    let result = snapshot(tab, &tree.nodes, &file_inputs, &mut batch);
+    if !batch.nodes.is_empty() {
+        if references.batches.len() == MAX_REFERENCE_SNAPSHOTS {
+            references.batches.pop_front();
+        }
+        references.batches.push_back(batch);
+    }
+    Ok(result)
+}
+
+async fn file_inputs(cdp: &mut Cdp, catalog: &Catalog, frame: &Frame) -> Result<HashSet<u32>> {
+    let session = Some(catalog.session(frame));
+    let document: Document = cdp
+        .request(session, Request::GetDocument { depth: 0 })
+        .await?;
+    let node_id = if catalog.is_target_root(frame) {
+        document.root.node_id
+    } else {
+        let owner: Backend = cdp
+            .request(
+                session,
+                Request::GetFrameOwner {
+                    frame_id: &frame.id,
+                },
+            )
+            .await?;
+        let described: Described = cdp
+            .request(
+                session,
+                Request::DescribeBackendNode {
+                    backend_node_id: owner.backend_node_id,
+                    depth: 1,
+                },
+            )
+            .await?;
+        let document = described
+            .node
+            .content_document
+            .context("Chromium iframe has no active document")?;
+        push_backend(cdp, session, document.backend_node_id).await?
+    };
+    let matches: Matches = cdp
+        .request(
+            session,
+            Request::QuerySelectorAll {
+                node_id,
+                selector: "input[type=file]:not(:disabled)",
+            },
+        )
+        .await?;
+    let mut files = HashSet::new();
+    for node_id in matches.node_ids.into_iter().take(MAX_SNAPSHOT_NODES) {
+        let described: Described = cdp
+            .request(session, Request::DescribeNode { node_id })
+            .await?;
+        files.insert(described.node.backend_node_id);
+    }
+    Ok(files)
+}
+
+pub(super) async fn act(
+    cdp: &mut Cdp,
+    catalog: &Catalog,
+    tab: &str,
+    target: TargetElement<'_>,
+    action: Action<'_>,
+) -> Result<Value> {
+    let (frame, node_id, label) =
+        match target {
+            TargetElement::Selector(selector) => {
+                let frame = catalog.select(None)?;
+                (
+                    frame,
+                    find(cdp, Some(catalog.session(frame)), selector).await?,
+                    format!("selector {selector:?}"),
+                )
+            }
+            TargetElement::Reference(element) => {
+                let frame = catalog
+                    .select(Some(&element.frame))
+                    .context(STALE_REFERENCE)?;
+                ensure!(frame.loader_id == element.loader, STALE_REFERENCE);
+                let session = Some(catalog.session(frame));
+                let tree: AxTree = cdp
+                    .request(
+                        session,
+                        Request::GetAccessibilityTree {
+                            frame_id: &frame.id,
+                        },
+                    )
+                    .await
+                    .context(STALE_REFERENCE)?;
+                ensure!(
+                    tree.nodes.iter().any(|node| !node.ignored
+                        && node.backend_dom_node_id == Some(element.backend_id)),
+                    STALE_REFERENCE
+                );
+                let _: Document = cdp
+                    .request(session, Request::GetDocument { depth: 0 })
+                    .await?;
+                let node_id = push_backend(cdp, session, element.backend_id)
+                    .await
+                    .context(STALE_REFERENCE)?;
+                (frame, node_id, "element reference".to_owned())
+            }
+        };
+    let session = Some(catalog.session(frame));
+    match action {
+        Action::Click => {
+            click(cdp, catalog, frame, node_id)
                 .await
-                .with_context(|| format!("cannot click browser selector {selector:?}"))?;
+                .with_context(|| format!("cannot click browser {label}"))?;
             Ok(json!({ "tab": tab, "clicked": true }))
         }
-        Operation::Type { selector, text } => {
+        Action::Type(text) => {
             ensure!(text.len() <= 128 << 10, "browser text exceeds 128 KiB");
-            let node_id = find(cdp, session, selector).await?;
             let tree: AxTree = cdp
                 .request(
                     session,
@@ -104,17 +281,17 @@ pub(super) async fn execute(
                 .await?;
             ensure!(
                 tree.nodes.first().is_some_and(AxNode::can_type),
-                "browser selector {selector:?} is not an enabled editable element"
+                "browser {label} is not an enabled editable element"
             );
-            cdp.ack(session, Request::BringToFront).await?;
+            let root = Some(catalog.root_session());
+            cdp.ack(root, Request::BringToFront).await?;
             cdp.ack(session, Request::Focus { node_id })
                 .await
-                .with_context(|| format!("cannot focus browser selector {selector:?}"))?;
-            cdp.ack(session, Request::InsertText { text }).await?;
+                .with_context(|| format!("cannot focus browser {label}"))?;
+            cdp.ack(root, Request::InsertText { text }).await?;
             Ok(json!({ "tab": tab, "typed": true }))
         }
-        Operation::Upload { selector, paths } => {
-            let node_id = find(cdp, session, selector).await?;
+        Action::Upload(paths) => {
             let described: Described = cdp
                 .request(session, Request::DescribeNode { node_id })
                 .await?;
@@ -124,15 +301,15 @@ pub(super) async fn execute(
                     && node
                         .attribute("type")
                         .is_some_and(|kind| kind.eq_ignore_ascii_case("file")),
-                "browser selector {selector:?} is not a file input"
+                "browser {label} is not a file input"
             );
             ensure!(
                 node.attribute("disabled").is_none(),
-                "browser selector {selector:?} is disabled"
+                "browser {label} is disabled"
             );
             ensure!(
                 paths.len() <= 1 || node.attribute("multiple").is_some(),
-                "file input {selector:?} does not accept multiple files"
+                "file input {label} does not accept multiple files"
             );
             validate_upload_files(paths).await?;
             cdp.ack(
@@ -146,6 +323,23 @@ pub(super) async fn execute(
             Ok(json!({ "tab": tab, "uploaded": paths.len() }))
         }
     }
+}
+
+async fn push_backend(cdp: &mut Cdp, session: Option<&str>, backend_node_id: u32) -> Result<u32> {
+    let reply: Matches = cdp
+        .request(
+            session,
+            Request::PushBackendNodes {
+                backend_node_ids: &[backend_node_id],
+            },
+        )
+        .await?;
+    reply
+        .node_ids
+        .first()
+        .copied()
+        .filter(|id| *id != 0)
+        .context("Chromium node is no longer available")
 }
 
 async fn find(cdp: &mut Cdp, session: Option<&str>, selector: &str) -> Result<u32> {
@@ -173,7 +367,9 @@ async fn find(cdp: &mut Cdp, session: Option<&str>, selector: &str) -> Result<u3
     }
 }
 
-async fn click(cdp: &mut Cdp, session: Option<&str>, node_id: u32) -> Result<()> {
+async fn click(cdp: &mut Cdp, catalog: &Catalog, frame: &Frame, node_id: u32) -> Result<()> {
+    let session = Some(catalog.session(frame));
+    let root = catalog.root_session();
     let tree: AxTree = cdp
         .request(
             session,
@@ -187,31 +383,47 @@ async fn click(cdp: &mut Cdp, session: Option<&str>, node_id: u32) -> Result<()>
         !tree.nodes.first().is_some_and(|node| node.flag("disabled")),
         "element is disabled"
     );
-    cdp.ack(session, Request::BringToFront).await?;
+    cdp.ack(Some(root), Request::BringToFront).await?;
+
+    let crossings = catalog.crossings(frame);
+    let mut owners = Vec::with_capacity(crossings.len());
+    for (child, parent_session) in crossings.into_iter().rev() {
+        let parent = Some(parent_session);
+        let _: Document = cdp
+            .request(parent, Request::GetDocument { depth: 0 })
+            .await?;
+        let owner: Backend = cdp
+            .request(
+                parent,
+                Request::GetFrameOwner {
+                    frame_id: &child.id,
+                },
+            )
+            .await?;
+        let owner_id = push_backend(cdp, parent, owner.backend_node_id).await?;
+        cdp.ack(parent, Request::ScrollIntoView { node_id: owner_id })
+            .await?;
+        owners.push((parent_session, owner.backend_node_id));
+    }
     cdp.ack(session, Request::ScrollIntoView { node_id })
         .await?;
     let quads: ContentQuads = cdp
         .request(session, Request::GetContentQuads { node_id })
         .await?;
     let layout: LayoutMetrics = cdp.request(session, Request::GetLayoutMetrics).await?;
+    let viewport = layout.css_layout_viewport;
     let mut descendants: Option<Matches> = None;
     for [x0, y0, x1, y1, x2, y2, x3, y3] in quads.quads {
-        let x = ((x0 + x1 + x2 + x3) / 4.0).round().clamp(
-            0.0,
-            (layout.css_layout_viewport.client_width - 1.0).max(0.0),
-        ) as i32;
-        let y = ((y0 + y1 + y2 + y3) / 4.0).round().clamp(
-            0.0,
-            (layout.css_layout_viewport.client_height - 1.0).max(0.0),
-        ) as i32;
-        let hit: Hit = cdp
-            .request(session, Request::GetNodeForLocation { x, y })
-            .await?;
-        let Some(mut hit_id) = hit.node_id else {
+        let mut x = (x0 + x1 + x2 + x3) / 4.0;
+        let mut y = (y0 + y1 + y2 + y3) / 4.0;
+        if !viewport.contains(x, y) {
+            continue;
+        }
+        let hit = hit_at(cdp, session, &viewport, x, y).await?;
+        let Some(mut hit_id) = hit.node_id.filter(|_| hit.frame_id == frame.id) else {
             continue;
         };
         if hit_id != node_id {
-            // A hit can resolve to a text node inside the intended element.
             let hit_node: Described = cdp
                 .request(session, Request::DescribeNode { node_id: hit_id })
                 .await?;
@@ -239,22 +451,79 @@ async fn click(cdp: &mut Cdp, session: Option<&str>, node_id: u32) -> Result<()>
                 continue;
             }
         }
-        for kind in [MouseEvent::MousePressed, MouseEvent::MouseReleased] {
-            cdp.ack(
-                session,
-                Request::DispatchMouseEvent {
-                    kind,
-                    x,
-                    y,
-                    button: "left",
-                    click_count: 1,
-                },
-            )
-            .await?;
+        let mut visible = true;
+        for &(parent_session, owner) in owners.iter().rev() {
+            let parent = Some(parent_session);
+            let layout: LayoutMetrics = cdp.request(parent, Request::GetLayoutMetrics).await?;
+            let model: BoxReply = cdp
+                .request(
+                    parent,
+                    Request::GetBoxModel {
+                        backend_node_id: owner,
+                    },
+                )
+                .await?;
+            let [left, top, right, tr_y, br_x, bottom, bl_x, bl_y] = model.model.content;
+            let [bl, bt, br, _, _, bb, _, _] = model.model.border;
+            ensure!(
+                (tr_y - top).abs() < 0.5
+                    && (br_x - right).abs() < 0.5
+                    && (bl_x - left).abs() < 0.5
+                    && (bl_y - bottom).abs() < 0.5
+                    && ((br - bl) - model.model.width).abs() <= 1.0
+                    && ((bb - bt) - model.model.height).abs() <= 1.0
+                    && right > left
+                    && bottom > top,
+                "transformed Chromium iframe cannot be clicked safely"
+            );
+            if x >= right - left || y >= bottom - top {
+                visible = false;
+                break;
+            }
+            x += left;
+            y += top;
+            if !layout.css_layout_viewport.contains(x, y)
+                || hit_at(cdp, parent, &layout.css_layout_viewport, x, y)
+                    .await?
+                    .backend_node_id
+                    != owner
+            {
+                visible = false;
+                break;
+            }
         }
+        if !visible {
+            continue;
+        }
+        let event = |kind| Request::DispatchMouseEvent {
+            kind,
+            x: x.round() as i32,
+            y: y.round() as i32,
+            button: "left",
+            click_count: 1,
+        };
+        cdp.ack(Some(root), event(MouseEvent::MousePressed)).await?;
+        cdp.release(root, event(MouseEvent::MouseReleased)).await?;
         return Ok(());
     }
     bail!("element is not visible or is obscured")
+}
+
+async fn hit_at(
+    cdp: &mut Cdp,
+    session: Option<&str>,
+    viewport: &LayoutViewport,
+    x: f64,
+    y: f64,
+) -> Result<Hit> {
+    cdp.request(
+        session,
+        Request::GetNodeForLocation {
+            x: (x + viewport.page_x).round() as i32,
+            y: (y + viewport.page_y).round() as i32,
+        },
+    )
+    .await
 }
 
 async fn validate_upload_files(paths: &[String]) -> Result<()> {
@@ -275,7 +544,7 @@ async fn validate_upload_files(paths: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn snapshot(tab: &str, nodes: &[AxNode]) -> Value {
+fn snapshot(tab: &str, nodes: &[AxNode], files: &HashSet<u32>, batch: &mut Batch) -> Value {
     let index: HashMap<&str, &AxNode> = nodes
         .iter()
         .map(|node| (node.node_id.as_str(), node))
@@ -298,12 +567,47 @@ fn snapshot(tab: &str, nodes: &[AxNode]) -> Value {
                 truncated = true;
                 break;
             }
+            let role = node
+                .role
+                .as_ref()
+                .and_then(AxValue::text)
+                .unwrap_or_default();
+            let mut actions = Vec::new();
+            let reference = node.backend_dom_node_id.and_then(|id| {
+                if !node.flag("disabled") {
+                    if files.contains(&id) {
+                        actions.push("upload");
+                    }
+                    if node.can_type() {
+                        actions.push("type");
+                    }
+                    if matches!(
+                        role,
+                        "button"
+                            | "link"
+                            | "checkbox"
+                            | "radio"
+                            | "switch"
+                            | "tab"
+                            | "menuitem"
+                            | "menuitemcheckbox"
+                            | "menuitemradio"
+                            | "option"
+                            | "combobox"
+                            | "DisclosureTriangle"
+                            | "togglebutton"
+                    ) {
+                        actions.push("click");
+                    }
+                }
+                if actions.is_empty() {
+                    return None;
+                }
+                batch.nodes.insert(id);
+                Some(format!("{}:{id}", batch.ticket))
+            });
             visible.push(SnapshotNode {
-                role: node
-                    .role
-                    .as_ref()
-                    .and_then(AxValue::text)
-                    .unwrap_or_default(),
+                role,
                 name: node
                     .name
                     .as_ref()
@@ -316,6 +620,8 @@ fn snapshot(tab: &str, nodes: &[AxNode]) -> Value {
                 checked: node.property("checked"),
                 selected: node.property("selected"),
                 expanded: node.property("expanded"),
+                actions,
+                reference,
                 depth,
             });
         }
@@ -331,7 +637,7 @@ fn snapshot(tab: &str, nodes: &[AxNode]) -> Value {
                 .filter_map(|id| index.get(id.as_str()).map(|node| (*node, next_depth))),
         );
     }
-    json!({ "tab": tab, "nodes": visible, "truncated": truncated })
+    json!({ "tab": tab, "frame": batch.frame, "nodes": visible, "truncated": truncated })
 }
 
 #[derive(Serialize)]
@@ -348,6 +654,10 @@ struct SnapshotNode<'a> {
     selected: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expanded: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<&'static str>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
     depth: u16,
 }
 
@@ -374,6 +684,8 @@ struct AxTree {
 #[serde(rename_all = "camelCase")]
 struct AxNode {
     node_id: String,
+    #[serde(rename = "backendDOMNodeId")]
+    backend_dom_node_id: Option<u32>,
     parent_id: Option<String>,
     #[serde(default)]
     child_ids: Vec<String>,
@@ -441,6 +753,8 @@ struct Described {
 #[serde(rename_all = "camelCase")]
 struct DomNode {
     node_id: u32,
+    backend_node_id: u32,
+    content_document: Option<Box<DomNode>>,
     node_type: u8,
     node_name: String,
     parent_id: Option<u32>,
@@ -467,6 +781,8 @@ struct Matches {
 #[serde(rename_all = "camelCase")]
 struct Hit {
     node_id: Option<u32>,
+    backend_node_id: u32,
+    frame_id: String,
 }
 
 #[derive(Deserialize)]
@@ -483,6 +799,33 @@ struct LayoutMetrics {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LayoutViewport {
+    page_x: f64,
+    page_y: f64,
     client_width: f64,
     client_height: f64,
+}
+
+impl LayoutViewport {
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= 0.0 && y >= 0.0 && x.round() < self.client_width && y.round() < self.client_height
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Backend {
+    backend_node_id: u32,
+}
+
+#[derive(Deserialize)]
+struct BoxReply {
+    model: BoxModel,
+}
+
+#[derive(Deserialize)]
+struct BoxModel {
+    content: [f64; 8],
+    border: [f64; 8],
+    width: f64,
+    height: f64,
 }

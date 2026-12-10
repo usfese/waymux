@@ -80,10 +80,15 @@ pub struct AccessResult {
 pub enum BrowserOperation {
     Start {
         executable: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     Tabs,
     NewTab {
         url: String,
+    },
+    Frames {
+        tab: String,
     },
     Navigate {
         tab: String,
@@ -91,23 +96,47 @@ pub enum BrowserOperation {
     },
     Snapshot {
         tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<String>,
     },
     Screenshot {
         tab: String,
     },
     Click {
         tab: String,
-        selector: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        reference: Option<String>,
     },
     Type {
         tab: String,
-        selector: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        reference: Option<String>,
         text: String,
     },
     Upload {
         tab: String,
-        selector: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        reference: Option<String>,
         paths: Vec<String>,
+    },
+    Dialog {
+        tab: String,
+    },
+    AcceptDialog {
+        tab: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    DismissDialog {
+        tab: String,
+        id: String,
     },
     Downloads,
     CloseTab {

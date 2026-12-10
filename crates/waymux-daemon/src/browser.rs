@@ -3,13 +3,17 @@
 //! Automation of a private Chromium instance through a session-owned CDP pipe.
 
 mod cdp;
+mod frames;
 mod page;
+mod profile;
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -18,13 +22,21 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use waymux_protocol::BrowserOperation;
 
-use self::cdp::{Ack, Cdp, Request};
+use self::cdp::{Cdp, Request};
 
 /// A browser process and all local state for one Waymux session.
 pub(crate) struct Browser {
     child: Child,
     cdp: Cdp,
     scope: tempfile::TempDir,
+    _profile: Option<profile::Profile>,
+    tabs: HashMap<String, Tab>,
+    references: page::References,
+}
+
+struct Tab {
+    session: String,
+    frames: HashMap<String, String>,
 }
 
 /// Dispatch an operation while the caller holds the session's browser lock.
@@ -34,7 +46,10 @@ pub(crate) async fn execute(
     op: BrowserOperation,
 ) -> Result<Value> {
     match op {
-        BrowserOperation::Start { executable } => {
+        BrowserOperation::Start {
+            executable,
+            profile,
+        } => {
             if let Some(browser) = slot.as_mut() {
                 ensure!(
                     browser
@@ -46,13 +61,17 @@ pub(crate) async fn execute(
                 );
             }
             drop(slot.take());
-            let (browser, version) = Browser::start(Path::new(&executable), inner_socket).await?;
+            let (browser, version) =
+                Browser::start(Path::new(&executable), inner_socket, profile.as_deref()).await?;
             *slot = Some(browser);
-            Ok(json!({ "browser": version }))
+            Ok(json!({ "browser": version, "profile": profile }))
         }
         BrowserOperation::Stop => {
-            drop(slot.take());
-            Ok(json!({ "stopped": true }))
+            let graceful = match slot.take() {
+                Some(browser) => browser.shutdown().await,
+                None => true,
+            };
+            Ok(json!({ "stopped": true, "graceful": graceful }))
         }
         _ => {
             // If the dispatcher is cancelled during a pipe write, drop the
@@ -70,7 +89,11 @@ pub(crate) async fn execute(
 }
 
 impl Browser {
-    async fn start(executable: &Path, inner_socket: &Path) -> Result<(Self, String)> {
+    async fn start(
+        executable: &Path,
+        inner_socket: &Path,
+        name: Option<&str>,
+    ) -> Result<(Self, String)> {
         ensure!(
             executable.is_absolute(),
             "browser executable must be an absolute path"
@@ -87,6 +110,7 @@ impl Browser {
         let session_dir = inner_socket
             .parent()
             .context("session Wayland socket has no parent")?;
+        let profile = name.map(profile::Profile::acquire).transpose()?;
         let scope = tempfile::Builder::new()
             .prefix("browser-")
             .tempdir_in(session_dir)
@@ -97,7 +121,11 @@ impl Browser {
             .context("create private Chromium download directory")?;
 
         let mut profile_arg = std::ffi::OsString::from("--user-data-dir=");
-        profile_arg.push(scope.path().join("profile"));
+        if let Some(profile) = &profile {
+            profile_arg.push(profile.path());
+        } else {
+            profile_arg.push(scope.path().join("profile"));
+        }
 
         let (parent, child) =
             StdUnixStream::pair().context("create Chromium debugging socketpair")?;
@@ -169,10 +197,13 @@ impl Browser {
             child: process,
             cdp: Cdp::new(stream),
             scope,
+            _profile: profile,
+            tabs: HashMap::new(),
+            references: page::References::default(),
         };
         let version: BrowserVersion = browser
             .cdp
-            .request(None, Request::GetVersion)
+            .handshake()
             .await
             .context("initialize Chromium debugging pipe (check the executable and sandbox)")?;
         let download_path = downloads
@@ -193,10 +224,27 @@ impl Browser {
         Ok((browser, version.product))
     }
 
+    pub(crate) async fn shutdown(mut self) -> bool {
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            // Closing can produce EOF instead of a CDP reply; wait for the
+            // actual process status before releasing the profile lease.
+            let _ = self.cdp.ack(None, Request::CloseBrowser).await;
+            self.child.wait().await
+        })
+        .await;
+        if let Ok(Ok(status)) = closed {
+            return status.success();
+        }
+        self.kill_group();
+        let _ = self.child.wait().await;
+        false
+    }
+
     async fn operate(&mut self, op: BrowserOperation) -> Result<Value> {
         match op {
             BrowserOperation::Tabs => {
                 let targets: Targets = self.cdp.request(None, Request::GetTargets).await?;
+                self.prune_closed_tabs(&targets.target_infos);
                 let tabs: Vec<_> = targets
                     .target_infos
                     .into_iter()
@@ -225,6 +273,7 @@ impl Browser {
                             },
                         )
                         .await;
+                    self.forget_tab(&target.target_id);
                 }
                 result
             }
@@ -232,42 +281,71 @@ impl Browser {
                 page::check_url(&url)?;
                 self.on_tab(&tab, page::Operation::Navigate(&url)).await
             }
-            BrowserOperation::Snapshot { tab } => {
-                self.on_tab(&tab, page::Operation::Snapshot).await
+            BrowserOperation::Frames { tab } => Ok(self.frame_catalog(&tab).await?.listing(&tab)),
+            BrowserOperation::Snapshot { tab, frame } => {
+                let catalog = self.frame_catalog(&tab).await?;
+                page::read_snapshot(
+                    &mut self.cdp,
+                    &catalog,
+                    &mut self.references,
+                    &tab,
+                    frame.as_deref(),
+                )
+                .await
             }
             BrowserOperation::Screenshot { tab } => {
                 self.on_tab(&tab, page::Operation::Screenshot).await
             }
-            BrowserOperation::Click { tab, selector } => {
-                self.on_tab(&tab, page::Operation::Click(&selector)).await
+            BrowserOperation::Click {
+                tab,
+                selector,
+                reference,
+            } => {
+                self.element_action(
+                    &tab,
+                    selector.as_deref(),
+                    reference.as_deref(),
+                    page::Action::Click,
+                )
+                .await
             }
             BrowserOperation::Type {
                 tab,
                 selector,
+                reference,
                 text,
             } => {
-                self.on_tab(
+                self.element_action(
                     &tab,
-                    page::Operation::Type {
-                        selector: &selector,
-                        text: &text,
-                    },
+                    selector.as_deref(),
+                    reference.as_deref(),
+                    page::Action::Type(&text),
                 )
                 .await
             }
             BrowserOperation::Upload {
                 tab,
                 selector,
+                reference,
                 paths,
             } => {
-                self.on_tab(
+                self.element_action(
                     &tab,
-                    page::Operation::Upload {
-                        selector: &selector,
-                        paths: &paths,
-                    },
+                    selector.as_deref(),
+                    reference.as_deref(),
+                    page::Action::Upload(&paths),
                 )
                 .await
+            }
+            BrowserOperation::Dialog { tab } => {
+                let session = self.tab_session(&tab).await?;
+                Ok(json!({ "tab": tab, "dialog": self.cdp.dialog(&session) }))
+            }
+            BrowserOperation::AcceptDialog { tab, id, text } => {
+                self.handle_dialog(&tab, &id, true, text.as_deref()).await
+            }
+            BrowserOperation::DismissDialog { tab, id } => {
+                self.handle_dialog(&tab, &id, false, None).await
             }
             BrowserOperation::CloseTab { tab } => {
                 self.tab_info(&tab).await?;
@@ -276,6 +354,7 @@ impl Browser {
                     .request(None, Request::CloseTarget { target_id: &tab })
                     .await?;
                 ensure!(result.success, "Chromium did not close tab {tab:?}");
+                self.forget_tab(&tab);
                 Ok(json!({ "tab": tab, "closed": true }))
             }
             BrowserOperation::Downloads => {
@@ -310,8 +389,15 @@ impl Browser {
         Ok(info.target_info)
     }
 
-    async fn on_tab(&mut self, tab: &str, op: page::Operation<'_>) -> Result<Value> {
-        self.tab_info(tab).await?;
+    async fn tab_session(&mut self, tab: &str) -> Result<String> {
+        // Browser-level round trips record dialog events even if a renderer is blocked.
+        if let Err(error) = self.tab_info(tab).await {
+            self.forget_tab(tab);
+            return Err(error);
+        }
+        if let Some(tab) = self.tabs.get(tab) {
+            return Ok(tab.session.clone());
+        }
         let attached: AttachedTarget = self
             .cdp
             .request(
@@ -323,26 +409,121 @@ impl Browser {
             )
             .await
             .with_context(|| format!("attach to Chromium tab {tab:?}"))?;
-        let result = page::execute(&mut self.cdp, &attached.session_id, tab, op).await;
-        if self.cdp.is_connected() {
-            // Tabs may close or navigate themselves during input. A stale CDP
-            // target session should not supersede the outcome of the operation.
-            let _: Result<Ack> = self
-                .cdp
-                .request(
-                    None,
-                    Request::DetachFromTarget {
-                        session_id: &attached.session_id,
-                    },
-                )
-                .await;
-        }
-        result
+        self.cdp
+            .ack(Some(&attached.session_id), Request::EnablePage)
+            .await?;
+        self.tabs.insert(
+            tab.to_owned(),
+            Tab {
+                session: attached.session_id.clone(),
+                frames: HashMap::new(),
+            },
+        );
+        Ok(attached.session_id)
     }
-}
 
-impl Drop for Browser {
-    fn drop(&mut self) {
+    fn forget_tab(&mut self, tab: &str) {
+        if let Some(tab) = self.tabs.remove(tab) {
+            self.cdp.forget_session(&tab.session);
+        }
+        self.references.forget_tab(tab);
+    }
+
+    fn prune_closed_tabs(&mut self, live: &[TargetInfo]) {
+        let closed: Vec<_> = self
+            .tabs
+            .keys()
+            .filter(|tab| !live.iter().any(|info| &info.id == *tab))
+            .cloned()
+            .collect();
+        for tab in closed {
+            self.forget_tab(&tab);
+        }
+    }
+
+    async fn frame_catalog(&mut self, tab: &str) -> Result<frames::Catalog> {
+        let session = self.tab_session(tab).await?;
+        ensure!(
+            self.cdp.dialog(&session).is_none(),
+            "browser tab has an open JavaScript dialog"
+        );
+        let targets: Targets = self.cdp.request(None, Request::GetTargets).await?;
+        self.prune_closed_tabs(&targets.target_infos);
+        let tab = self.tabs.get_mut(tab).context("browser tab closed")?;
+        tab.frames
+            .retain(|id, _| targets.target_infos.iter().any(|target| &target.id == id));
+        frames::Catalog::read(
+            &mut self.cdp,
+            &session,
+            &targets.target_infos,
+            &mut tab.frames,
+        )
+        .await
+    }
+
+    async fn element_action(
+        &mut self,
+        tab: &str,
+        selector: Option<&str>,
+        reference: Option<&str>,
+        action: page::Action<'_>,
+    ) -> Result<Value> {
+        let target = match (selector, reference) {
+            (Some(selector), None) => page::TargetElement::Selector(selector),
+            (None, Some(reference)) => {
+                page::TargetElement::Reference(self.references.resolve(tab, reference)?)
+            }
+            _ => anyhow::bail!("provide exactly one browser CSS selector or element reference"),
+        };
+        let catalog = self.frame_catalog(tab).await?;
+        page::act(&mut self.cdp, &catalog, tab, target, action).await
+    }
+
+    async fn handle_dialog(
+        &mut self,
+        tab: &str,
+        id: &str,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<Value> {
+        let session = self.tab_session(tab).await?;
+        let dialog = self
+            .cdp
+            .dialog(&session)
+            .filter(|dialog| dialog.id == id)
+            .context("stale browser dialog; inspect the tab again")?;
+        if let Some(text) = text {
+            ensure!(
+                dialog.opening.kind == "prompt",
+                "only a prompt accepts dialog text"
+            );
+            ensure!(
+                text.len() <= 128 << 10,
+                "browser prompt text exceeds 128 KiB"
+            );
+        }
+        self.cdp
+            .ack(
+                Some(&session),
+                Request::HandleDialog {
+                    accept,
+                    prompt_text: text,
+                },
+            )
+            .await?;
+        Ok(json!({ "tab": tab, "id": id, "accepted": accept }))
+    }
+
+    async fn on_tab(&mut self, tab: &str, op: page::Operation<'_>) -> Result<Value> {
+        let session = self.tab_session(tab).await?;
+        ensure!(
+            self.cdp.dialog(&session).is_none(),
+            "browser tab has an open JavaScript dialog"
+        );
+        page::execute(&mut self.cdp, &session, tab, op).await
+    }
+
+    fn kill_group(&self) {
         if let Some(pid) = self
             .child
             .id()
@@ -352,6 +533,12 @@ impl Drop for Browser {
             // Child still owns the unreaped PID, so it cannot have been reused.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 
@@ -380,6 +567,8 @@ struct TargetInfo {
     kind: String,
     url: String,
     title: String,
+    #[serde(rename = "parentFrameId")]
+    parent_frame_id: Option<String>,
 }
 
 #[derive(Deserialize)]

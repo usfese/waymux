@@ -643,8 +643,8 @@ static TOOLS: [ToolSpec; 25] = [
         name: "waymux_browser",
         verb: "browser",
         argv: &["browser"],
-        description: "Drive Chromium started in this Waymux session with a fresh private \
-                      profile (local-only). Cannot attach to your host browser.",
+        description: "Drive Chromium started in this Waymux session (local-only), with \
+                      a fresh or named private profile. Cannot attach to your host browser.",
         params: &[
             pos("name", ParamType::StringT, true, "Session name."),
             flag(
@@ -652,17 +652,18 @@ static TOOLS: [ToolSpec; 25] = [
                 "op",
                 ParamType::JsonObjectT,
                 true,
-                "Operation object: kind is start (absolute executable), tabs, new_tab (url), \
-                 navigate (tab,url), snapshot/screenshot/close_tab (tab), click (tab,selector), \
-                 type (tab,selector,text), upload (tab,selector,paths), downloads, or stop. \
-                 Use tab IDs returned by tabs or new_tab; selectors are CSS.",
+                "Operation object: start (absolute executable, optional profile), tabs, new_tab (url), \
+                 navigate (tab,url), frames (tab), snapshot (tab, optional frame), screenshot/close_tab (tab), \
+                 click/type/upload (tab and exactly one of ref or CSS selector; type adds text, upload adds paths), \
+                 dialog (tab), accept_dialog (tab,id,optional text for prompt), dismiss_dialog (tab,id), downloads, or stop. \
+                 Use IDs and refs returned by Waymux.",
             ),
             flag(
                 "trace_dir",
                 "trace-dir",
                 ParamType::StringT,
                 false,
-                "For navigate/click/type/upload: new absolute directory for before/after evidence.",
+                "For navigate/click/type/upload/accept_dialog/dismiss_dialog: new absolute directory for before/after evidence.",
             ),
         ],
     },

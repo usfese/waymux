@@ -593,18 +593,28 @@ impl Registry {
     }
 
     pub async fn destroy(&self, name: &str) -> Result<()> {
-        let (tx, child_pids, cgroup, tmpfs) = {
+        let mut entry = {
             let mut sessions = self.inner.sessions.lock().await;
-            let mut entry = sessions
+            sessions
                 .remove(name)
-                .ok_or_else(|| anyhow!(DestroyError::NotFound))?;
-            (
-                entry.kill.take(),
-                std::mem::take(&mut entry.child_pids),
-                entry.cgroup.take(),
-                entry.tmpfs.take(),
-            )
+                .ok_or_else(|| anyhow!(DestroyError::NotFound))?
         };
+        #[cfg(target_os = "linux")]
+        {
+            let browser = entry.browser.clone();
+            // Cancel in-flight automation before acquiring its per-session slot.
+            entry.automation_lifetime.send_replace(());
+            let browser = browser.lock().await.take();
+            if let Some(browser) = browser {
+                if !browser.shutdown().await {
+                    tracing::warn!(session = name, "Chromium did not shut down cleanly");
+                }
+            }
+        }
+        let tx = entry.kill.take();
+        let child_pids = std::mem::take(&mut entry.child_pids);
+        let cgroup = entry.cgroup.take();
+        let tmpfs = entry.tmpfs.take();
         #[cfg(feature = "metering")]
         if let Some(sink) = self.inner.usage_sink.as_ref() {
             sink.emit(UsageEvent::SessionStop {

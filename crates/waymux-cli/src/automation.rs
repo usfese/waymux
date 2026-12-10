@@ -66,23 +66,52 @@ impl Command {
                 ))
             }
             Self::Browser(op) => {
-                let (kind, tab, selector) = match op {
-                    BrowserOperation::Navigate { tab, .. } => ("browser navigate", tab, None),
-                    BrowserOperation::Click { tab, selector } => {
-                        ("browser click", tab, Some(selector))
+                let (kind, tab, selector, reference) = match op {
+                    BrowserOperation::Navigate { tab, .. } => ("browser navigate", tab, None, None),
+                    BrowserOperation::Click {
+                        tab,
+                        selector,
+                        reference,
+                    } => (
+                        "browser click",
+                        tab,
+                        selector.as_deref(),
+                        reference.as_deref(),
+                    ),
+                    BrowserOperation::Type {
+                        tab,
+                        selector,
+                        reference,
+                        ..
+                    } => (
+                        "browser type",
+                        tab,
+                        selector.as_deref(),
+                        reference.as_deref(),
+                    ),
+                    BrowserOperation::Upload {
+                        tab,
+                        selector,
+                        reference,
+                        ..
+                    } => (
+                        "browser upload",
+                        tab,
+                        selector.as_deref(),
+                        reference.as_deref(),
+                    ),
+                    BrowserOperation::AcceptDialog { tab, id, .. } => {
+                        ("browser accept_dialog", tab, None, Some(id.as_str()))
                     }
-                    BrowserOperation::Type { tab, selector, .. } => {
-                        ("browser type", tab, Some(selector))
-                    }
-                    BrowserOperation::Upload { tab, selector, .. } => {
-                        ("browser upload", tab, Some(selector))
+                    BrowserOperation::DismissDialog { tab, id } => {
+                        ("browser dismiss_dialog", tab, None, Some(id.as_str()))
                     }
                     _ => return None,
                 };
                 Some((
                     kind,
                     Scope::Tab(tab.clone()),
-                    json!({"tab": tab, "selector": selector}),
+                    json!({"tab": tab, "selector": selector, "ref": reference}),
                 ))
             }
             _ => None,
@@ -106,7 +135,10 @@ impl Scope {
             },
             Self::Tab(tab) => RequestMethod::Browser {
                 name,
-                op: BrowserOperation::Snapshot { tab: tab.clone() },
+                op: BrowserOperation::Snapshot {
+                    tab: tab.clone(),
+                    frame: None,
+                },
             },
         }
     }

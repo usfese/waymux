@@ -216,6 +216,48 @@ host-side instance over D-Bus unless you pass a fresh profile
 (`--user-data-dir` / `--new-window`). Without it, your "inner" launch silently
 focuses the host window instead of rendering inside the session.
 
+### Automate a private Chromium browser
+
+`waymux browser` starts a separate, sandboxed Chromium instance inside a
+Waymux session. It uses a private debugging pipe, not a TCP debug port, and
+cannot attach to a host browser or use a host Chromium profile. Provide the
+absolute path of your Chromium executable:
+
+```sh
+waymux new web-auto --size 1280x800
+waymux --json browser web-auto --op '{"kind":"start","executable":"/usr/bin/chromium"}'
+waymux --json browser web-auto --op '{"kind":"new_tab","url":"https://example.org"}'
+# Replace TAB with the tab ID returned above.
+waymux --json browser web-auto --op '{"kind":"snapshot","tab":"TAB"}'
+waymux browser web-auto --op '{"kind":"stop"}'
+```
+
+Use a CSS `selector` on `click`, `type`, or `upload` for a top-level document,
+or pass an opaque `ref` from a snapshot instead (not both). A snapshot lists
+`actions` on nodes that support them; use the ref for one of those actions
+rather than guessing coordinates from the accessibility tree. Refs belong to
+the tab and document that issued them. Navigation to a new document, replacing
+the element (even with identical markup), or eviction can make a ref stale.
+Take a fresh snapshot in the intended tab and frame before retrying.
+
+To work inside an iframe, issue `frames` with the tab ID, then pass a listed
+frame ID as `frame` to `snapshot`. This works for same-origin and cross-site
+frames. Pass the resulting element ref and tab ID to the action.
+
+If a page opens a JavaScript dialog, use `dialog` with its tab ID to read it
+(`dialog: null` means none). Pass the reported `id` and tab ID to
+`accept_dialog` or `dismiss_dialog`; `accept_dialog` optionally takes `text`
+for a prompt. A previous dialog ID cannot act on a new dialog.
+
+By default, each browser start uses a fresh profile. To keep cookies and local
+storage across browser restarts and session recreation, add `"profile":"my-test"`
+to `start`. Names are 1–64 ASCII letters, digits, underscores or hyphens.
+Named profiles live under Waymux's state directory (`$XDG_STATE_HOME`, or
+`~/.local/state` by default) and can be used by only one running browser at a
+time. `stop` (or removing the Waymux session) normally shuts Chromium down
+before releasing the profile. An abrupt kill does not guarantee that recent
+changes are saved. Retained profiles may contain authenticated sessions.
+
 ## Spawn a full Plasma 6 desktop
 
 waymux can host a nested compositor as an inner client. Launch KWin (Plasma 6)
@@ -424,28 +466,16 @@ without falling back to pixels. Custom-drawn controls without an accessibility
 provider still need screenshots and raw input. These operations do not
 discover or interact with applications on the host desktop.
 
-`browser` launches a separate Chromium instance and talks to it through a
-private pipe. Use an absolute path to an installed browser and run as a
-non-root user with Chromium's sandbox available. It never attaches to an
-existing profile, and it does not open a debugging port:
-
-```sh
-waymux --json browser demo --op '{"kind":"start","executable":"/usr/bin/chromium"}'
-waymux --json browser demo --op '{"kind":"new_tab","url":"https://example.org"}'
-# Replace TAB with the new tab's returned ID.
-waymux --json browser demo --op '{"kind":"snapshot","tab":"TAB"}'
-```
-
-Other operations are `tabs`, `navigate`, `screenshot`, `click`, `type`,
-`upload`, `downloads`, `close_tab`, and `stop`. Actions use CSS selectors
-for the selected tab, not coordinates supplied by the caller. `upload`
-takes `paths` to local files; `downloads` reports the browser's private
-download directory. Copy anything you want to keep before stopping the
-browser or removing the session.
+See [Automate a private Chromium browser](#automate-a-private-chromium-browser)
+for browser setup, element references, frames, dialogs, and named profiles.
+`upload` takes absolute paths to local files; `downloads` reports the
+per-session download directory. Copy downloads you want to keep before
+stopping the browser or removing the session.
 
 Pass `--trace-dir /absolute/path/to/new-dir` to a native `run` or a browser
-`navigate`, `click`, `type`, or `upload` to save before/after state and PNGs
-plus the outcome in `trace.json`. A trace covers one CLI call, so run each
+`navigate`, `click`, `type`, `upload`, `accept_dialog`, or `dismiss_dialog`
+to save before/after state and PNGs plus the outcome in `trace.json`.
+A trace covers one CLI call, so run each
 step separately if you need separate images. Captures may contain private
 application data; traces are opt-in and stored in an owner-only directory.
 MCP exposes the same operations as `waymux_accessibility` and `waymux_browser`,
