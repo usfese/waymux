@@ -78,8 +78,10 @@ if [[ -z "$bindir" ]]; then
     ffmpeg_lib="$ffmpeg/lib"
   fi
   export CARGO_TARGET_DIR="$work/target"
+  target_dir=$(cd "$root" && cargo metadata --locked --no-deps --format-version 1 |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
   (cd "$root" && cargo build --release --locked -p waymux-cli -p waymux-daemon -p waymux-session -p waymux-mcp -p waymux-attach)
-  bindir="$CARGO_TARGET_DIR/release"
+  bindir="$target_dir/release"
 elif [[ -n "$ffmpeg" ]]; then
   ffmpeg_lib="$ffmpeg/lib"
 fi

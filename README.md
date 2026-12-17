@@ -141,7 +141,8 @@ waymux-run --first-frame --artifacts ./gui-output -- ./my-app
 ```
 
 The installer places the commands on `~/.local/bin` without `sudo`; use
-`--prefix` for a different location. It uses a compatible system FFmpeg
+`--prefix` for a different location. Install the build dependencies above
+and Python 3. The installer uses a compatible system FFmpeg
 (libavcodec 60–62), or builds pinned FFmpeg 8.1 into the private installation
 when the system ABI is unsupported. That fallback also requires `curl`,
 `make`, `xz`, and `patchelf`. Existing compatible library builds can be
