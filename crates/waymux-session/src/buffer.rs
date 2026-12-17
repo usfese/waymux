@@ -33,6 +33,26 @@ pub enum BufferKind {
 }
 
 impl BufferKind {
+    /// Whether this is a client image understood by the window capture path.
+    /// Check SHM layout/mapping, not pixel values. DMA-BUF layout and format
+    /// are validated when creating the Wayland buffer; don't force readback.
+    pub(crate) fn is_client_frame(&self) -> bool {
+        match self {
+            Self::Shm(s) => {
+                s.width > 0
+                    && s.height > 0
+                    && s.width.checked_mul(4).is_some_and(|row| s.stride >= row)
+                    && matches!(
+                        s.format,
+                        WEnum::Value(wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888)
+                    )
+                    && self.with_bytes(|_, _, _, _, _| ()).is_some()
+            }
+            Self::Dmabuf(d) => d.stride >= d.width as u32 * 4,
+            Self::SinglePixel(_) | Self::Invalid => false,
+        }
+    }
+
     /// Borrow the buffer bytes without an intermediate allocation. The
     /// closure receives `(bytes, width, height, stride, format)` where
     /// `bytes` is a view directly into the backing mmap. Returns None for

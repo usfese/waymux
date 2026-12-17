@@ -15,8 +15,8 @@ use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use waymux_protocol::{
-    decode_frame, encode_frame, Request, RequestMethod, Response, WindowInfo,
-    CURRENT_PROTOCOL_VERSION,
+    decode_frame, encode_frame, Request, RequestMethod, Response, WaitForFirstFrameResult,
+    WindowInfo, CURRENT_PROTOCOL_VERSION, FIRST_FRAME_CAPABILITY,
 };
 
 /// Read one length-prefixed frame; `None` on clean EOF.
@@ -71,7 +71,7 @@ async fn serve_one(listener: UnixListener) {
                     req.id,
                     &HelloOk {
                         server_protocol: CURRENT_PROTOCOL_VERSION,
-                        capabilities: vec!["subscribe".into()],
+                        capabilities: vec!["subscribe".into(), FIRST_FRAME_CAPABILITY.into()],
                     },
                 )
                 .unwrap();
@@ -80,6 +80,18 @@ async fn serve_one(listener: UnixListener) {
             RequestMethod::WaitForIdle { .. } => {
                 // Always busy -> the CLI prints the idle envelope then exits 1.
                 let resp = Response::success(req.id, &IdleResult { idle: false }).unwrap();
+                write_response(&mut stream, &resp).await;
+            }
+            RequestMethod::WaitForFirstFrame {
+                name,
+                selector,
+                timeout_ms,
+            } => {
+                assert_eq!(name, "test");
+                assert_eq!(selector.pid, Some(123));
+                assert_eq!(timeout_ms, 50);
+                let resp =
+                    Response::success(req.id, &WaitForFirstFrameResult { window: None }).unwrap();
                 write_response(&mut stream, &resp).await;
             }
             RequestMethod::Subscribe { .. } => {
@@ -100,6 +112,33 @@ async fn serve_one(listener: UnixListener) {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn first_frame_timeout_keeps_the_wait_exit_envelope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("waymux.sock");
+    let server = tokio::spawn(serve_one(UnixListener::bind(&socket).unwrap()));
+
+    let (code, stdout) = run_cli(
+        &socket,
+        &[
+            "wait",
+            "test",
+            "--first-frame",
+            "--pid",
+            "123",
+            "--timeout-ms",
+            "50",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!({"ok": true, "verb": "wait", "data": null})
+    );
+    server.await.unwrap();
 }
 
 /// Run the built `waymux` binary against the fake daemon and return

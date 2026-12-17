@@ -14,7 +14,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{timeout, Instant};
 use waymux_protocol::{
     encode_frame, CreateSessionParams, Event, EventBody, HelloResult, Rect, Request, RequestMethod,
-    Response, WindowInfo, CURRENT_PROTOCOL_VERSION,
+    Response, WaitForFirstFrameResult, WindowInfo, WindowSelector, CURRENT_PROTOCOL_VERSION,
 };
 
 use wayland_client::{
@@ -547,6 +547,183 @@ async fn toplevel_created_by_client_shows_up_in_list_windows() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn wait_for_first_frame_selects_the_delayed_window_and_accepts_black_shm() {
+    use std::os::fd::AsFd;
+    use tokio::sync::oneshot;
+
+    let daemon = Daemon::spawn().await;
+    let mut rpc = daemon.connect().await;
+    rpc.hello().await;
+    let session = "first-frame";
+    let create = rpc
+        .request(RequestMethod::CreateSession(CreateSessionParams {
+            name: session.into(),
+            width: 160,
+            height: 120,
+            scale: 1,
+            env: Default::default(),
+            share_clipboard: false,
+            share_audio: false,
+            mem_cap_mb: None,
+            cpu_cap_pct: None,
+            disk_quota_mb: None,
+            fd_limit: None,
+            api_key_id: None,
+            codec: None,
+            gpu_type: None,
+        }))
+        .await;
+    assert!(create.ok, "{:?}", create.error);
+
+    let (discovered_tx, discovered_rx) = oneshot::channel();
+    let (paint_tx, paint_rx) = oneshot::channel();
+    let (detach_tx, detach_rx) = oneshot::channel();
+    let (detached_tx, detached_rx) = oneshot::channel();
+    let (finish_tx, finish_rx) = oneshot::channel();
+    let socket = daemon.state_dir.join(session).join("wayland.sock");
+    let client = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let stream = std::os::unix::net::UnixStream::connect(socket)?;
+        let conn = Connection::from_socket(stream)?;
+        let (globals, mut queue) = registry_queue_init::<ClientState>(&conn)?;
+        let qh = queue.handle();
+        let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=6, ())?;
+        let wm_base = globals.bind::<XdgWmBase, _, _>(&qh, 1..=5, ())?;
+        let shm = globals.bind::<WlShm, _, _>(&qh, 1..=1, ())?;
+        let mut state = ClientState::default();
+        let toplevel = |title: &str| {
+            let surface = compositor.create_surface(&qh, ());
+            let role = wm_base
+                .get_xdg_surface(&surface, &qh, ())
+                .get_toplevel(&qh, ());
+            role.set_app_id("waymux.frame-test".into());
+            role.set_title(title.into());
+            surface.commit();
+            surface
+        };
+
+        let ready = toplevel("Ready");
+        let delayed = toplevel("Delayed");
+        queue.roundtrip(&mut state)?;
+
+        let (width, height) = (16, 8);
+        let stride = width * 4;
+        let size = stride * height;
+        let file = tempfile::tempfile()?;
+        file.set_len(size as u64)?; // zero RGB is opaque black in XRGB8888
+        let pool = shm.create_pool(file.as_fd(), size, &qh, ());
+        let ready_buf =
+            pool.create_buffer(0, width, height, stride, wl_shm::Format::Xrgb8888, &qh, ());
+        ready.attach(Some(&ready_buf), 0, 0);
+        ready.damage(0, 0, width, height);
+        ready.commit();
+        queue.roundtrip(&mut state)?;
+        discovered_tx.send(()).unwrap();
+
+        // The test, not elapsed time, decides when the selected window paints.
+        paint_rx.blocking_recv()?;
+        let delayed_buf =
+            pool.create_buffer(0, width, height, stride, wl_shm::Format::Xrgb8888, &qh, ());
+        delayed.attach(Some(&delayed_buf), 0, 0);
+        delayed.damage(0, 0, width, height);
+        delayed.commit();
+        queue.roundtrip(&mut state)?;
+
+        detach_rx.blocking_recv()?;
+        delayed.attach(None, 0, 0);
+        delayed.commit();
+        queue.roundtrip(&mut state)?;
+        detached_tx.send(()).unwrap();
+        finish_rx.blocking_recv()?;
+        Ok(())
+    });
+
+    let bound = Duration::from_secs(3);
+    timeout(bound, discovered_rx).await.unwrap().unwrap();
+    let response = rpc
+        .request(RequestMethod::ListWindows {
+            name: session.into(),
+        })
+        .await;
+    let windows: Vec<WindowInfo> = response.decode_result().unwrap();
+    let ready = windows.iter().find(|w| w.title == "Ready").unwrap();
+    let delayed = windows.iter().find(|w| w.title == "Delayed").unwrap();
+    assert!(ready.first_frame_ready);
+    assert!(!delayed.first_frame_ready);
+
+    let make_wait = |timeout_ms| RequestMethod::WaitForFirstFrame {
+        name: session.into(),
+        selector: WindowSelector {
+            app_id: Some("waymux.frame-test".into()),
+            pid: Some(std::process::id() as i32),
+            nth: Some(1),
+            ..Default::default()
+        },
+        timeout_ms,
+    };
+    let response = rpc.request(make_wait(25)).await;
+    let before: WaitForFirstFrameResult = response.decode_result().unwrap();
+    assert!(
+        before.window.is_none(),
+        "a discoverable window isn't a first frame"
+    );
+
+    let window = {
+        let waiter = rpc.request(make_wait(2_000));
+        tokio::pin!(waiter);
+        assert!(timeout(Duration::from_millis(25), &mut waiter)
+            .await
+            .is_err());
+        paint_tx.send(()).unwrap();
+        let response = timeout(bound, waiter).await.unwrap();
+        let after: WaitForFirstFrameResult = response.decode_result().unwrap();
+        after
+            .window
+            .expect("the selected window committed black SHM")
+    };
+    assert_eq!(window.id, delayed.id);
+    assert!(window.first_frame_ready);
+
+    let response = rpc.request(make_wait(0)).await;
+    let existing: WaitForFirstFrameResult = response.decode_result().unwrap();
+    assert_eq!(existing.window.unwrap().id, delayed.id);
+
+    let response = rpc
+        .request(RequestMethod::Screenshot {
+            name: session.into(),
+            window_id: Some(delayed.id),
+            format: waymux_protocol::ScreenshotFormat::Png,
+        })
+        .await;
+    let shot: waymux_protocol::SessionCtlScreenshot = response.decode_result().unwrap();
+    assert_eq!((shot.width, shot.height), (16, 8));
+    let mut reader = png::Decoder::new(shot.png.as_slice()).read_info().unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut bytes).unwrap();
+    assert!(bytes[..frame.buffer_size()]
+        .chunks_exact(4)
+        .all(|p| p == [0, 0, 0, 255]));
+
+    detach_tx.send(()).unwrap();
+    timeout(bound, detached_rx).await.unwrap().unwrap();
+    let response = rpc.request(make_wait(0)).await;
+    let detached: WaitForFirstFrameResult = response.decode_result().unwrap();
+    assert!(
+        detached.window.is_none(),
+        "detached buffers are no longer capturable"
+    );
+
+    finish_tx.send(()).unwrap();
+    timeout(bound, client).await.unwrap().unwrap().unwrap();
+    assert!(
+        rpc.request(RequestMethod::DestroySession {
+            name: session.into(),
+        })
+        .await
+        .ok
+    );
 }
 
 #[tokio::test]

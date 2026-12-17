@@ -385,8 +385,8 @@ static TOOLS: [ToolSpec; 25] = [
         name: "waymux_wait",
         verb: "wait",
         argv: &["wait"],
-        description: "Block until a window matching a selector appears, or timeout \
-                      (local-only).",
+        description: "Wait for a matching window, optionally until it has a capturable \
+                      client frame (local-only).",
         params: &[
             pos("name", ParamType::StringT, true, "Session name."),
             flag(
@@ -422,7 +422,12 @@ static TOOLS: [ToolSpec; 25] = [
                 "nth",
                 ParamType::IntegerT,
                 false,
-                "Select the nth (0-based) matching window.",
+                "Select the nth (0-based) matching window in window ID order.",
+            ),
+            boolflag(
+                "first_frame",
+                "first-frame",
+                "Wait for a capturable client frame, not just window discovery.",
             ),
             flag(
                 "timeout_ms",

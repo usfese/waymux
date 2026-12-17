@@ -127,8 +127,8 @@ jobs:
             ffmpeg python3 dbus procps fonts-dejavu-core \
             chromium kwrite foot qt6-wayland python3-gi gir1.2-gtk-3.0 at-spi2-core
       - uses: Swatinem/rust-cache@v2
-      - name: Build daemon, CLI, compositor, and MCP binaries
-        run: cargo build --locked -p waymux-cli -p waymux-daemon -p waymux-session -p waymux-mcp
+      - name: Build Waymux binaries for the GUI checks
+        run: cargo build --locked -p waymux-cli -p waymux-daemon -p waymux-session -p waymux-mcp -p waymux-attach
       - name: Run the embedded-app e2e (llvmpipe, no GPU)
         env:
           WAYMUX_E2E_NO_BUILD: "1"
@@ -141,6 +141,8 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
           GALLIUM_DRIVER: llvmpipe
         run: bash tests/e2e/run-e2e-accessibility.sh
+      - name: Exercise user-local install and first-frame capture
+        run: bash tests/e2e/installed-run.sh target/debug
 
   deny:
     name: cargo deny

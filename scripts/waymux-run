@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 # waymux-run: run a command inside a fresh, headless, no-GPU waymux Wayland
-# session. Think "xvfb-run, for Wayland": it creates a session, points
-# WAYLAND_DISPLAY at the session's inner socket, runs your command, and always
-# collects a screenshot (and, with --record, a lossless FFV1 clip) into
-# ARTIFACT_DIR. It exits with your command's status.
+# session. Think "xvfb-run, for Wayland": it creates a session, runs a
+# test command or captures the first frame of a native app, and cleans up.
 #
 # Usage:
-#   waymux-run -- <command> [args...]
+#   waymux-run -- <test-command> [args...]
 #   waymux-run --size 1920x1080 --record -- ./run-gui-tests.sh
+#   waymux-run --first-frame --artifacts ./out -- ./my-app
 #
 # Options:
-#   --size WxH       session size (default 1280x800)
-#   --record         record a lossless FFV1 clip for the whole run
-#   --name NAME      session name (default "run")
-#   --artifacts DIR  output dir (default ARTIFACT_DIR or ./waymux-artifacts)
-#   -h, --help       show this help
+#   --size WxH          session size (default 1280x800)
+#   --record            record a lossless FFV1 clip for the whole run
+#   --first-frame       launch a native app, capture its first available frame, and exit
+#   --timeout-ms MS     first-frame wait budget (default 10000)
+#   --name NAME         session name (default: unique for this invocation)
+#   --artifacts DIR     output dir (default ARTIFACT_DIR or ./waymux-artifacts)
+#   -h, --help          show this help
 #
 # Environment:
-#   ARTIFACT_DIR     where the screenshot/recording land (default ./waymux-artifacts)
 #   WAYMUX_BINDIR    dir holding the waymux binaries, if not already on PATH
 #   LIBGL_ALWAYS_SOFTWARE / GALLIUM_DRIVER / WAYMUX_DISABLE_SYNCOBJ
 #                    forced to software defaults unless you set them
@@ -25,17 +25,28 @@ set -uo pipefail
 
 SIZE=1280x800
 RECORD=0
-NAME=run
+NAME="run-$$-$RANDOM"
 ART="${ARTIFACT_DIR:-./waymux-artifacts}"
+FIRST_FRAME=0
+WAIT_MS=10000
 while [ $# -gt 0 ]; do
   case "$1" in
-    --size)      SIZE="$2"; shift 2;;
-    --record)    RECORD=1; shift;;
-    --name)      NAME="$2"; shift 2;;
-    --artifacts) ART="$2"; shift 2;;
-    -h|--help)   sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
-    --)          shift; break;;
-    *)           echo "waymux-run: unknown option: $1 (did you forget '--' before the command?)" >&2; exit 2;;
+    --size|--name|--artifacts|--timeout-ms)
+      if [ "$#" -lt 2 ] || [[ -z "$2" || "$2" == --* ]]; then
+        echo "waymux-run: missing value for $1" >&2; exit 2
+      fi
+      case "$1" in
+        --size) SIZE=$2;;
+        --name) NAME=$2;;
+        --artifacts) ART=$2;;
+        --timeout-ms) WAIT_MS=$2;;
+      esac
+      shift 2;;
+    --record) RECORD=1; shift;;
+    --first-frame) FIRST_FRAME=1; shift;;
+    -h|--help) sed -n '2,/^set /{ /^set /d; p; }' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --) shift; break;;
+    *) echo "waymux-run: unknown option: $1 (did you forget '--' before the command?)" >&2; exit 2;;
   esac
 done
 [ $# -ge 1 ] || { echo "waymux-run: no command given; use: waymux-run -- <command>" >&2; exit 2; }
@@ -48,34 +59,75 @@ export WAYMUX_DISABLE_SYNCOBJ="${WAYMUX_DISABLE_SYNCOBJ:-1}"
 command -v waymux >/dev/null 2>&1 || {
   echo "waymux-run: 'waymux' not found on PATH (set WAYMUX_BINDIR to its directory)" >&2; exit 127; }
 
-# The per-session sockets rely on a 0700 runtime dir for access control.
-if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "${XDG_RUNTIME_DIR:-/nonexistent}" ]; then
-  XDG_RUNTIME_DIR="$(mktemp -d)"; export XDG_RUNTIME_DIR
-fi
-chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
-mkdir -p "$ART"
+json_field() {
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][sys.argv[1]])' "$1"
+}
 
-REC=""
+CREATED=0
+REC=
+PRIVATE_RUNTIME=
+DAEMON=
 cleanup() {
-  [ "$RECORD" = 1 ] && waymux record stop "$NAME" >/dev/null 2>&1
-  # Final-state screenshot (best-effort).
-  waymux screenshot-desktop "$NAME" -o "$ART/$NAME.png" >/dev/null 2>&1
-  [ "$RECORD" = 1 ] && [ -n "$REC" ] && [ -f "$REC" ] && cp "$REC" "$ART/$NAME.mkv" 2>/dev/null
-  waymux rm "$NAME" >/dev/null 2>&1
+  if (( CREATED )); then
+    if (( RECORD )); then waymux record stop "$NAME" >/dev/null 2>&1 || true; fi
+    if (( !FIRST_FRAME )); then
+      waymux screenshot-desktop "$NAME" -o "$ART/$NAME.png" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$REC" && -f "$REC" ]]; then cp -- "$REC" "$ART/$NAME.mkv" || true; fi
+    waymux rm "$NAME" >/dev/null || true
+  fi
+  if [[ -n "$DAEMON" ]]; then
+    kill "$DAEMON" 2>/dev/null || true
+    wait "$DAEMON" 2>/dev/null || true
+  fi
+  if [[ -n "$PRIVATE_RUNTIME" ]]; then rm -rf -- "$PRIVATE_RUNTIME"; fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+unset DISPLAY XAUTHORITY WAYMUX_REMOTE
+if [[ ! -d "${XDG_RUNTIME_DIR:-/nonexistent}" ]]; then
+  PRIVATE_RUNTIME=$(mktemp -d /tmp/wmx-run.XXXXXX) || exit 1
+  export XDG_RUNTIME_DIR="$PRIVATE_RUNTIME" WAYMUX_NO_AUTOSPAWN=1
+  unset WAYMUX_SOCKET WAYMUX_STATE_DIR
+  waymux serve &
+  DAEMON=$!
+  for ((attempt=0; attempt<60; attempt++)); do
+    [[ -S "$XDG_RUNTIME_DIR/waymux.sock" ]] && break
+    kill -0 "$DAEMON" 2>/dev/null || exit 1
+    sleep .05
+  done
+fi
+mkdir -p -- "$ART" || exit 1
 
-# Create the session. A local verb auto-spawns the daemon when its socket is
-# absent, so a fresh container or shell works with no separate setup.
-waymux new "$NAME" --size "$SIZE" >/dev/null 2>&1 || {
-  echo "waymux-run: failed to create session '$NAME'" >&2; exit 1; }
-export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/waymux/$NAME/wayland.sock"
+session=$(waymux --json new "$NAME" --size "$SIZE") || { printf '%s\n' "$session" >&2; exit 1; }
+CREATED=1
+export WAYLAND_DISPLAY="${WAYMUX_STATE_DIR:-$XDG_RUNTIME_DIR/waymux}/$NAME/wayland.sock"
 
-if [ "$RECORD" = 1 ]; then
-  REC=$(waymux --json record start "$NAME" --codec ffv1 --min-fps 15 2>/dev/null \
-        | python3 -c 'import sys,json;print(json.load(sys.stdin).get("data",{}).get("path",""))' 2>/dev/null || true)
+if (( RECORD )); then
+  recording=$(waymux --json record start "$NAME" --codec ffv1 --min-fps 15) || { printf '%s\n' "$recording" >&2; exit 1; }
+  REC=$(json_field path <<< "$recording") || exit 1
 fi
 
-# Run the user command with WAYLAND_DISPLAY pointed at the session.
-"$@"
+if (( FIRST_FRAME )); then
+  executable=$(type -P -- "$1") || { printf 'waymux-run: executable not found: %s\n' "$1" >&2; exit 127; }
+  executable=$(realpath -s -- "$executable") || exit 1
+  shift
+  spawned=$(waymux --json spawn "$NAME" -- /bin/sh -c 'cd "$1" && shift && exec "$@"' waymux-run "$PWD" "$executable" "$@") ||
+    { printf '%s\n' "$spawned" >&2; exit 1; }
+  pid=$(json_field pid <<< "$spawned") || exit 1
+  window=$(waymux --json wait "$NAME" --first-frame --pid "$pid" --timeout-ms "$WAIT_MS") ||
+    { printf '%s\n' "$window" >&2; exit 1; }
+  id=$(json_field id <<< "$window") || exit 1
+  waymux screenshot "$NAME" "$id" --output "$ART/$NAME.png"
+  exit $?
+fi
+
+# Do not let a single-instance application hand off to the host desktop's bus.
+if command -v dbus-run-session >/dev/null 2>&1; then
+  dbus-run-session -- "$@"
+else
+  unset DBUS_SESSION_BUS_ADDRESS
+  "$@"
+fi
 exit $?

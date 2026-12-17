@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 
 /// A live per-session cgroup. Drop semantics are deliberately empty —
-/// `Registry::destroy` calls `cleanup` explicitly after killing children.
+/// the session supervisor kills children and attempts removal during teardown.
 #[derive(Debug)]
 pub struct SessionCgroup {
     pub path: PathBuf,
@@ -144,7 +144,7 @@ impl SessionCgroup {
     /// Try once to rmdir the leaf cgroup. Returns `true` on success or when
     /// the directory is already gone, `false` if the kernel rejected rmdir
     /// (typically EBUSY because PIDs are still mid-exit). Caller is expected
-    /// to retry on false; see `Registry::destroy`'s 10× 200ms retry loop.
+    /// to retry on false; the session supervisor retries at 200 ms intervals.
     pub fn try_remove(&self) -> bool {
         match std::fs::remove_dir(&self.path) {
             Ok(_) => true,

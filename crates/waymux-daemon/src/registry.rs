@@ -9,7 +9,7 @@
 //! the cleanup path symmetric between "destroy" and "unexpected exit".
 
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -48,11 +48,12 @@ pub struct SessionMeta {
     pub attached: bool,
 }
 
+type ShutdownComplete = oneshot::Sender<std::io::Result<()>>;
+
 struct SessionEntry {
     meta: SessionMeta,
-    /// Consumed by `destroy()`. Sending triggers the supervisor's kill path.
-    /// Dropping without sending is harmless (supervisor keeps waiting on child).
-    kill: Option<oneshot::Sender<()>>,
+    /// Requests shutdown and passes back a channel for teardown completion.
+    kill: Option<oneshot::Sender<ShutdownComplete>>,
     /// PIDs of processes spawned into this session via `spawn_child`.
     /// Pruned when ChildExited fires; killed (SIGTERM) by `destroy()`.
     child_pids: Vec<u32>,
@@ -105,6 +106,7 @@ pub struct Registry {
 
 pub(crate) struct Inner {
     sessions: Mutex<HashMap<String, SessionEntry>>,
+    reserved_names: std::sync::Mutex<HashSet<String>>,
     /// Window tags keyed by (session name, window id).
     /// Window ids come from the session; daemon-side tag storage is
     /// authoritative. Cleared when the session is destroyed.
@@ -126,6 +128,55 @@ pub(crate) struct Inner {
     /// `main()` does not return before SIGTERM-driven session teardown
     /// completes (orphaned cgroups, sockets, child processes otherwise).
     supervisor_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// Owns the name and its on-disk/cgroup paths from before setup until teardown ends.
+struct SessionName {
+    inner: Arc<Inner>,
+    name: String,
+}
+
+impl SessionName {
+    fn reserve(inner: &Arc<Inner>, name: &str) -> Result<Self> {
+        let mut names = inner.reserved_names.lock().expect("session names lock");
+        if names.contains(name) {
+            bail!(CreateError::AlreadyExists);
+        }
+        let name = name.to_owned();
+        names.insert(name.clone());
+        Ok(Self {
+            inner: inner.clone(),
+            name,
+        })
+    }
+
+    fn finish(mut self, exit_code: i32) {
+        // Release the name and publish destruction in order. A listener
+        // reacting immediately to this event can safely reuse the name.
+        let name = std::mem::take(&mut self.name);
+        let mut names = self
+            .inner
+            .reserved_names
+            .lock()
+            .expect("session names lock");
+        names.remove(&name);
+        let _ = self
+            .inner
+            .events_tx
+            .send(Event::new(EventBody::SessionDestroyed { name, exit_code }));
+    }
+}
+
+impl Drop for SessionName {
+    fn drop(&mut self) {
+        if !self.name.is_empty() {
+            self.inner
+                .reserved_names
+                .lock()
+                .expect("session names lock")
+                .remove(&self.name);
+        }
+    }
 }
 
 /// Max log lines retained per session (rolling). 1024 lines is generous
@@ -153,6 +204,7 @@ impl Registry {
         let reg = Self {
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashMap::new()),
+                reserved_names: std::sync::Mutex::new(HashSet::new()),
                 tags: Mutex::new(HashMap::new()),
                 state_dir,
                 session_bin,
@@ -174,6 +226,7 @@ impl Registry {
         Self {
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashMap::new()),
+                reserved_names: std::sync::Mutex::new(HashSet::new()),
                 tags: Mutex::new(HashMap::new()),
                 state_dir,
                 session_bin,
@@ -291,13 +344,7 @@ impl Registry {
         #[cfg(not(feature = "metering"))]
         let _ = &api_key_id;
 
-        {
-            let sessions = self.inner.sessions.lock().await;
-            if sessions.contains_key(&name) {
-                bail!(CreateError::AlreadyExists);
-            }
-        }
-
+        let reservation = SessionName::reserve(&self.inner, &name)?;
         let session_dir = self.inner.state_dir.join(&name);
         tokio::fs::create_dir_all(&session_dir)
             .await
@@ -478,7 +525,7 @@ impl Registry {
         // naturally exits and we stop forwarding that session's events.
         let events_inner = self.inner.clone();
         let events_name = name.clone();
-        tokio::spawn(async move {
+        let events = tokio::spawn(async move {
             accept_and_forward_events(events_listener, events_name, events_inner).await;
         });
 
@@ -514,10 +561,6 @@ impl Registry {
             Arc::new(Mutex::new(std::collections::VecDeque::new()));
         {
             let mut sessions = self.inner.sessions.lock().await;
-            if sessions.contains_key(&name) {
-                let _ = child.kill().await;
-                bail!(CreateError::AlreadyExists);
-            }
             #[cfg(feature = "metering")]
             if let Some(sink) = self.inner.usage_sink.as_ref() {
                 sink.emit(UsageEvent::SessionStart {
@@ -550,18 +593,17 @@ impl Registry {
                 },
             );
 
-            let inner = self.inner.clone();
-            let supervised_name = name.clone();
-            let supervised_socket = inner_socket.clone();
-            let supervisor_handle = tokio::spawn(async move {
-                session_supervisor(supervised_name, child, kill_rx, supervised_socket, inner).await;
-            });
-            // Audit C9: track the handle so shutdown_all can await it.
-            self.inner
-                .supervisor_handles
-                .lock()
-                .await
-                .push(supervisor_handle);
+            self.broadcast(EventBody::SessionCreated { name: name.clone() });
+            let supervisor_handle = tokio::spawn(session_supervisor(
+                reservation,
+                child,
+                kill_rx,
+                session_dir,
+                events,
+            ));
+            let mut supervisors = self.inner.supervisor_handles.lock().await;
+            supervisors.retain(|supervisor| !supervisor.is_finished());
+            supervisors.push(supervisor_handle);
 
             if let Some(out) = stdout {
                 spawn_log_drainer(
@@ -583,7 +625,6 @@ impl Registry {
             }
         }
 
-        self.broadcast(EventBody::SessionCreated { name: name.clone() });
         info!(%name, pid, "session created");
 
         Ok(CreateSessionResult {
@@ -593,91 +634,19 @@ impl Registry {
     }
 
     pub async fn destroy(&self, name: &str) -> Result<()> {
-        let mut entry = {
-            let mut sessions = self.inner.sessions.lock().await;
-            sessions
-                .remove(name)
-                .ok_or_else(|| anyhow!(DestroyError::NotFound))?
-        };
-        #[cfg(target_os = "linux")]
+        let (done, completion) = oneshot::channel();
         {
-            let browser = entry.browser.clone();
-            // Cancel in-flight automation before acquiring its per-session slot.
-            entry.automation_lifetime.send_replace(());
-            let browser = browser.lock().await.take();
-            if let Some(browser) = browser {
-                if !browser.shutdown().await {
-                    tracing::warn!(session = name, "Chromium did not shut down cleanly");
-                }
-            }
+            let mut sessions = self.inner.sessions.lock().await;
+            let request = sessions
+                .get_mut(name)
+                .and_then(|entry| entry.kill.take())
+                .ok_or(DestroyError::NotFound)?;
+            request.send(done).map_err(|_| DestroyError::NotFound)?;
         }
-        let tx = entry.kill.take();
-        let child_pids = std::mem::take(&mut entry.child_pids);
-        let cgroup = entry.cgroup.take();
-        let tmpfs = entry.tmpfs.take();
-        #[cfg(feature = "metering")]
-        if let Some(sink) = self.inner.usage_sink.as_ref() {
-            sink.emit(UsageEvent::SessionStop {
-                ts: usage_events::now(),
-                run_id: &self.inner.run_id,
-                session: name,
-                exit_code: None,
-            })
-            .await;
-        }
-        // SIGTERM every process that was spawned into this session.
-        // Ignore ESRCH — the process may have already exited.
-        for pid in &child_pids {
-            unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) };
-        }
-        if !child_pids.is_empty() {
-            info!(%name, pids = ?child_pids, "session destroy: SIGTERMed spawned children");
-        }
-        // Forget any tags this session accumulated.
-        self.inner.tags.lock().await.retain(|(s, _), _| s != name);
-        // Sending may fail if the supervisor already exited (child died
-        // naturally a moment ago); either way the session is gone.
-        if let Some(tx) = tx {
-            let _ = tx.send(());
-        }
-        // Unmount the tmpfs (lazy / MNT_DETACH so it doesn't block on
-        // children still holding open fds against files inside). The
-        // supervisor's later remove_dir on the underlying dir then succeeds
-        // because the umount has detached the tmpfs.
-        if let Some(t) = tmpfs {
-            t.unmount();
-        }
-        // Best-effort cgroup teardown.
-        if let Some(cg) = cgroup {
-            tokio::spawn(async move {
-                // Audit task #75: nuke the entire session subtree atomically
-                // before attempting rmdir. SIGTERM'ing only `child_pids` left
-                // chromium's GPU/utility/zygote subprocesses alive — cgroup.kill
-                // catches them all. Best-effort: silent on older kernels or
-                // when the leaf is missing.
-                cg.kill_all();
-                // Audit fix C10: retry rmdir on EBUSY. cgroup.kill is
-                // synchronous-ish (the kernel signals every PID in the
-                // cgroup, but they have to actually die before rmdir
-                // works); the retry handles the "PIDs still mid-exit" race.
-                for attempt in 0..10 {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if cg.try_remove() {
-                        tracing::debug!(
-                            path = %cg.path.display(), attempt,
-                            "cgroup cleaned up"
-                        );
-                        return;
-                    }
-                }
-                tracing::warn!(
-                    path = %cg.path.display(),
-                    "cgroup cleanup: still busy after 10 retries (~2s); leaving in place"
-                );
-            });
-        }
-        info!(%name, "session destroy requested");
-        Ok(())
+        completion
+            .await
+            .context("session supervisor did not finish teardown")?
+            .context("remove session runtime directory")
     }
 
     pub async fn shutdown_all(&self) {
@@ -689,13 +658,11 @@ impl Registry {
             let _ = self.destroy(&name).await;
         }
         // Audit C9: actually wait for supervisors to finish their teardown
-        // (SIGTERM grace, child cleanup, JSONL session_stop emit) before
-        // returning. The pre-fix 200ms sleep was a soft no-op — `main()`
-        // would return before the supervisors finished, leaving orphaned
-        // cgroups, sockets, and child processes. 8s is the worst-case
-        // budget: 5s SIGTERM grace + ~2s SIGKILL grace + slack.
+        // including ones which exited naturally or were already stopping.
+        // Allow for browser shutdown, compositor SIGTERM/SIGKILL, and
+        // best-effort cgroup removal.
         let handles: Vec<_> = std::mem::take(&mut *self.inner.supervisor_handles.lock().await);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
         for h in handles {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let _ = tokio::time::timeout(remaining, h).await;
@@ -1504,78 +1471,96 @@ pub(crate) fn client_environment(
 }
 
 async fn session_supervisor(
-    name: String,
+    reservation: SessionName,
     mut child: Child,
-    kill_rx: oneshot::Receiver<()>,
-    inner_socket: PathBuf,
-    inner: Arc<Inner>,
+    mut kill_rx: oneshot::Receiver<ShutdownComplete>,
+    session_dir: PathBuf,
+    events: tokio::task::JoinHandle<()>,
 ) {
-    tokio::pin!(kill_rx);
-    #[cfg_attr(not(feature = "metering"), allow(unused_variables))]
-    let exit_code = tokio::select! {
-        status = child.wait() => {
-            status.as_ref().map(exit_code_of).unwrap_or(-1)
-        }
-        _ = &mut kill_rx => {
-            shutdown_child(&mut child).await
-        }
+    let SessionName { name, inner } = &reservation;
+    let (mut completion, natural_exit) = tokio::select! {
+        biased;
+        request = &mut kill_rx => (request.ok(), None),
+        status = child.wait() => (None, Some(status.as_ref().map(exit_code_of).unwrap_or(-1))),
     };
-    // If the session exited on its own (destroy not called), remove it.
-    // The presence of the entry tells us destroy() didn't run; in that case
-    // we are responsible for emitting session_stop with the real exit code.
-    #[cfg_attr(not(feature = "metering"), allow(unused_variables))]
-    let (was_natural_exit, tmpfs_to_unmount) = {
-        let mut sessions = inner.sessions.lock().await;
-        match sessions.remove(&name) {
-            Some(mut entry) => (true, entry.tmpfs.take()),
-            None => (false, None),
+    let mut entry = inner
+        .sessions
+        .lock()
+        .await
+        .remove(name)
+        .expect("supervised session entry");
+    // A destroy can have requested completion just as the child exited.
+    if natural_exit.is_some() {
+        completion = kill_rx.try_recv().ok();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        entry.automation_lifetime.send_replace(());
+        let browser = entry.browser.lock().await.take();
+        if let Some(browser) = browser {
+            if !browser.shutdown().await {
+                tracing::warn!(session = name, "Chromium did not shut down cleanly");
+            }
         }
+    }
+    for pid in entry.child_pids {
+        // SAFETY: the PID came from a spawned session client. ESRCH is fine.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    let exit_code = match natural_exit {
+        Some(code) => code,
+        None => shutdown_child(&mut child).await,
+    };
+    events.abort();
+    let _ = events.await;
+    if let Some(cgroup) = entry.cgroup.take() {
+        cgroup.kill_all();
+        for attempt in 0..=10 {
+            if cgroup.try_remove() {
+                break;
+            }
+            if attempt == 10 {
+                tracing::warn!(path = %cgroup.path.display(), "session cgroup still busy after teardown");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    // The paths belong to this reservation until teardown is complete.
+    if let Some(tmpfs) = entry.tmpfs.take() {
+        tmpfs.unmount();
+    }
+    inner
+        .tags
+        .lock()
+        .await
+        .retain(|(session, _), _| session != name);
+    let removed = match tokio::fs::remove_dir_all(&session_dir).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(%name, %error, "could not remove session runtime directory");
+            Err(error)
+        }
+        _ => Ok(()),
     };
     #[cfg(feature = "metering")]
-    if was_natural_exit {
-        if let Some(sink) = inner.usage_sink.as_ref() {
-            sink.emit(UsageEvent::SessionStop {
-                ts: usage_events::now(),
-                run_id: &inner.run_id,
-                session: &name,
-                exit_code: Some(exit_code),
-            })
-            .await;
-        }
+    if let Some(sink) = inner.usage_sink.as_ref() {
+        sink.emit(UsageEvent::SessionStop {
+            ts: usage_events::now(),
+            run_id: &inner.run_id,
+            session: name,
+            exit_code: if completion.is_some() {
+                None
+            } else {
+                Some(exit_code)
+            },
+        })
+        .await;
     }
-    // Unmount BEFORE removing socket files: the sockets live inside the
-    // tmpfs, so the unlink targets after umount are on the underlying dir
-    // which the kernel re-exposes. (For destroy()-driven exits the unmount
-    // already happened there; tmpfs_to_unmount is None.)
-    if let Some(t) = tmpfs_to_unmount {
-        t.unmount();
-    }
-    inner.tags.lock().await.retain(|(s, _), _| s != &name);
-    // Per-session log_history is dropped when the entry leaves the map (above).
-    let _ = std::fs::remove_file(&inner_socket);
-    if let Some(parent) = inner_socket.parent() {
-        let _ = std::fs::remove_file(parent.join("control.sock"));
-        let _ = std::fs::remove_file(parent.join("events.sock"));
-        let _ = std::fs::remove_file(parent.join("attach.sock"));
-        // The session_dir doubles as XDG_RUNTIME_DIR for spawned children
-        // (registry.rs::spawn_child) — chromium, niri, kded, et al. write
-        // SingletonLock files, dconf caches, etc. into it. So at this
-        // point the dir is rarely empty in practice, and the previous
-        // `remove_dir` fell through silently and left a per-session dir
-        // behind under $XDG_RUNTIME_DIR/waymux/. cgroup.kill above has
-        // already terminated every PID rooted in the session, so any
-        // file still here is a dead-process artifact safe to nuke.
-        // The dir itself is `state_dir/<name>` which we own — no risk
-        // of touching unrelated state.
-        let _ = std::fs::remove_dir_all(parent);
-    }
-    let _ = inner
-        .events_tx
-        .send(Event::new(EventBody::SessionDestroyed {
-            name: name.clone(),
-            exit_code,
-        }));
     info!(%name, exit_code, "session supervisor exit");
+    reservation.finish(exit_code);
+    if let Some(done) = completion {
+        let _ = done.send(removed);
+    }
 }
 
 /// Upper bound on a session's virtual-output width/height. Guards against a

@@ -10,6 +10,7 @@ mod profile;
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 use std::process::Stdio;
@@ -29,6 +30,7 @@ pub(crate) struct Browser {
     child: Child,
     cdp: Cdp,
     scope: tempfile::TempDir,
+    _socket_tmp: tempfile::TempDir,
     _profile: Option<profile::Profile>,
     tabs: HashMap<String, Tab>,
     references: page::References,
@@ -112,9 +114,18 @@ impl Browser {
             .context("session Wayland socket has no parent")?;
         let profile = name.map(profile::Profile::acquire).transpose()?;
         let scope = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .prefix("browser-")
             .tempdir_in(session_dir)
             .context("create private Chromium directory")?;
+        // Chromium binds SingletonSocket inside a generated TMPDIR subdirectory.
+        // Unlike the session's Wayland socket, this path includes Chromium's
+        // generated suffix, so it needs a separate, short private base.
+        let socket_tmp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .prefix("waymux-chromium-")
+            .tempdir_in("/tmp")
+            .context("create private Chromium socket directory")?;
         let downloads = scope.path().join("downloads");
         tokio::fs::create_dir(&downloads)
             .await
@@ -159,7 +170,7 @@ impl Browser {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", scope.path())
-            .env("TMPDIR", scope.path())
+            .env("TMPDIR", socket_tmp.path())
             .env("XDG_RUNTIME_DIR", scope.path())
             .env("WAYLAND_DISPLAY", inner_socket)
             .stdin(Stdio::null())
@@ -197,6 +208,7 @@ impl Browser {
             child: process,
             cdp: Cdp::new(stream),
             scope,
+            _socket_tmp: socket_tmp,
             _profile: profile,
             tabs: HashMap::new(),
             references: page::References::default(),

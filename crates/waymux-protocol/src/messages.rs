@@ -48,6 +48,9 @@ use std::collections::BTreeMap;
 /// advertised by the respective capability strings in `HelloResult`.
 pub const CURRENT_PROTOCOL_VERSION: u32 = 4;
 
+/// Daemon capability for [`RequestMethod::WaitForFirstFrame`].
+pub const FIRST_FRAME_CAPABILITY: &str = "wait_for_first_frame";
+
 // ─── Request ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +118,13 @@ pub enum RequestMethod {
     WaitForIdle {
         name: String,
         quiet_ms: u32,
+        timeout_ms: u32,
+    },
+    /// Wait for the selected window to have a committed capturable client buffer.
+    WaitForFirstFrame {
+        name: String,
+        #[serde(default)]
+        selector: WindowSelector,
         timeout_ms: u32,
     },
     Subscribe {
@@ -1198,6 +1208,48 @@ pub struct SessionCtlScreenshot {
     pub png: Vec<u8>,
 }
 
+/// Exact-match window selection. `nth` is zero-based in window ID order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WindowSelector {
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub pid: Option<i32>,
+    #[serde(default)]
+    pub nth: Option<usize>,
+}
+
+impl WindowSelector {
+    /// Select by metadata first; callers may then test readiness of that window.
+    pub fn select(&self, mut windows: Vec<WindowInfo>) -> Option<WindowInfo> {
+        windows.retain(|w| {
+            self.app_id.as_ref().is_none_or(|id| *id == w.app_id)
+                && self.title.as_ref().is_none_or(|title| *title == w.title)
+                && self.tag.as_ref().is_none_or(|tag| w.tags.contains(tag))
+                && self.pid.is_none_or(|pid| pid == w.pid)
+        });
+        let nth = self.nth.unwrap_or(0);
+        if nth == 0 {
+            windows.into_iter().min_by_key(|w| w.id)
+        } else if nth < windows.len() {
+            windows.select_nth_unstable_by_key(nth, |w| w.id);
+            Some(windows.swap_remove(nth))
+        } else {
+            None
+        }
+    }
+}
+
+/// A matching window with a capturable frame, or `None` on timeout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitForFirstFrameResult {
+    pub window: Option<WindowInfo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub id: u32,
@@ -1219,6 +1271,9 @@ pub struct WindowInfo {
     /// struct as `None`, preserving back-compat.
     #[serde(default)]
     pub content_rect: Option<Rect>,
+    /// The window's capture tree currently has a committed SHM or DMA-BUF frame.
+    #[serde(default)]
+    pub first_frame_ready: bool,
 }
 
 #[cfg(test)]
@@ -2481,10 +2536,12 @@ mod tests {
                 width: 780,
                 height: 580,
             }),
+            first_frame_ready: true,
         };
         let bytes = rmp_serde::to_vec_named(&wi).unwrap();
         let back: WindowInfo = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(back.id, 5);
+        assert!(back.first_frame_ready);
         assert_eq!(
             back.content_rect,
             Some(Rect {
@@ -2698,6 +2755,7 @@ mod tests {
             wi.content_rect, None,
             "v2 fixture must default content_rect to None"
         );
+        assert!(!wi.first_frame_ready);
     }
 
     #[test]

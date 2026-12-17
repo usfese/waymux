@@ -132,6 +132,28 @@ cargo test --locked
 The release binaries land in `target/release/`: `waymux` (the CLI),
 `waymux-daemon`, `waymux-session`, `waymux-attach`.
 
+### Install for local development
+
+```sh
+bash scripts/install-local
+# Use an actual executable from your project; the wrapper closes the session after capture.
+waymux-run --first-frame --artifacts ./gui-output -- ./my-app
+```
+
+The installer places the commands on `~/.local/bin` without `sudo`; use
+`--prefix` for a different location. It uses a compatible system FFmpeg
+(libavcodec 60–62), or builds pinned FFmpeg 8.1 into the private installation
+when the system ABI is unsupported. That fallback also requires `curl`,
+`make`, `xz`, and `patchelf`. Existing compatible library builds can be
+supplied with `--ffmpeg-prefix`. No system FFmpeg is replaced.
+
+For separate steps, `waymux wait SESSION --first-frame --pid PID` waits for a
+window belonging to the process to have a capturable buffer. The default `wait`
+still reports window discovery. A valid all-black frame satisfies the frame
+wait; application-specific readiness (for example a loading screen disappearing)
+still needs its own assertion. `waymux rm` waits for cleanup before returning,
+so the same name can be reused immediately after success.
+
 ## Quickstart: run a session
 
 The `waymux` CLI is all you need: when a local command finds no running daemon,

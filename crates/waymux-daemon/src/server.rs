@@ -25,6 +25,7 @@ use crate::registry::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -33,7 +34,8 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use waymux_protocol::{
     decode_frame, encode_frame, AttachResult, ErrorCode, Event, EventBody, HelloResult, Request,
-    RequestMethod, Response, ResponseError, CURRENT_PROTOCOL_VERSION,
+    RequestMethod, Response, ResponseError, WaitForFirstFrameResult, WindowInfo, WindowSelector,
+    CURRENT_PROTOCOL_VERSION, FIRST_FRAME_CAPABILITY,
 };
 
 const MAX_FRAME_SIZE: usize = waymux_protocol::MAX_FRAME_SIZE;
@@ -198,6 +200,7 @@ fn handle_hello_gate(request: &Request, negotiated: &mut bool) -> Response {
                     capabilities: vec![
                         "subscribe".into(),
                         "spawn".into(),
+                        FIRST_FRAME_CAPABILITY.into(),
                         #[cfg(target_os = "linux")]
                         "accessibility".into(),
                         #[cfg(target_os = "linux")]
@@ -376,6 +379,16 @@ async fn dispatch(
             timeout_ms,
         } => match registry.wait_for_idle(&name, quiet_ms, timeout_ms).await {
             Ok(idle) => Response::success(id, &WaitForIdleResult { idle })
+                .unwrap_or_else(|e| internal_err(id, e)),
+            Err(e) => Response::failure(id, map_session_ctl_err(&e)),
+        },
+
+        RequestMethod::WaitForFirstFrame {
+            name,
+            selector,
+            timeout_ms,
+        } => match wait_for_first_frame(registry, name, selector, timeout_ms).await {
+            Ok(window) => Response::success(id, &WaitForFirstFrameResult { window })
                 .unwrap_or_else(|e| internal_err(id, e)),
             Err(e) => Response::failure(id, map_session_ctl_err(&e)),
         },
@@ -569,6 +582,65 @@ struct WaitForIdleResult {
     idle: bool,
 }
 
+async fn wait_for_first_frame(
+    registry: &Registry,
+    name: String,
+    selector: WindowSelector,
+    timeout_ms: u32,
+) -> Result<Option<WindowInfo>> {
+    use tokio::time::{timeout_at, Instant};
+
+    if timeout_ms == 0 {
+        let windows = registry.list_windows(&name).await?;
+        return Ok(selector.select(windows).filter(|w| w.first_frame_ready));
+    }
+
+    // Subscribe before querying so a frame committed during the snapshot
+    // still wakes us. Broadcast lag also wakes us to take a fresh snapshot.
+    let mut events = registry.subscribe_events();
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let registry = registry.clone();
+
+    // A timed-out request must not cancel a half-read RPC on the session's
+    // shared control connection. Let any in-flight snapshot drain in its own
+    // task while bounding the time the client waits for the result.
+    let waiter = tokio::spawn(async move {
+        while Instant::now() < deadline {
+            let windows = registry.list_windows(&name).await?;
+            if let Some(window) = selector.select(windows).filter(|w| w.first_frame_ready) {
+                return Ok(Some(window));
+            }
+
+            // The compositor-to-daemon event queue is lossy. Recheck
+            // authoritative state occasionally even after a silent drop.
+            // This also catches daemon-side tags applied during the wait.
+            let until = deadline.min(Instant::now() + Duration::from_millis(100));
+            let _ = timeout_at(until, async {
+                while let Ok(event) = events.recv().await {
+                    match event.body {
+                        EventBody::WindowCreated { name: n, .. }
+                        | EventBody::WindowDestroyed { name: n, .. }
+                        | EventBody::WindowChanged { name: n, .. }
+                        | EventBody::SessionDestroyed { name: n, .. }
+                        | EventBody::Damage { name: n, .. }
+                            if n == name =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+        }
+        Ok(None)
+    });
+    match timeout_at(deadline, waiter).await {
+        Ok(result) => result?,
+        Err(_) => Ok(None),
+    }
+}
+
 fn method_name(m: &RequestMethod) -> &'static str {
     match m {
         RequestMethod::Hello { .. } => "hello",
@@ -584,6 +656,7 @@ fn method_name(m: &RequestMethod) -> &'static str {
         RequestMethod::Screenshot { .. } => "screenshot",
         RequestMethod::ScreenshotDesktop { .. } => "screenshot_desktop",
         RequestMethod::WaitForIdle { .. } => "wait_for_idle",
+        RequestMethod::WaitForFirstFrame { .. } => "wait_for_first_frame",
         RequestMethod::Subscribe { .. } => "subscribe",
         RequestMethod::InjectKey { .. } => "inject_key",
         RequestMethod::InjectPointer { .. } => "inject_pointer",

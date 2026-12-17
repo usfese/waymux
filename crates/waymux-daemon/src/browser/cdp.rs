@@ -72,6 +72,11 @@ pub(super) enum Request<'a> {
     GetAccessibilityTree { frame_id: &'a str },
     #[serde(rename = "Accessibility.getPartialAXTree")]
     GetAccessibilityNode { node_id: u32, fetch_relatives: bool },
+    #[serde(rename = "Accessibility.getPartialAXTree")]
+    GetAccessibilityBackendNode {
+        backend_node_id: u32,
+        fetch_relatives: bool,
+    },
     #[serde(rename = "DOM.getDocument")]
     GetDocument { depth: u32 },
     #[serde(rename = "DOM.getFrameOwner")]

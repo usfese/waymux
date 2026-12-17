@@ -1099,26 +1099,31 @@ impl State {
             .iter()
             .map(|(id, (surface, _cid))| (*id, surface.clone()))
             .collect();
-        let s = self.inner.lock().unwrap();
-        s.windows
+        let mut windows: Vec<_> = self
+            .inner
+            .lock()
+            .unwrap()
+            .windows
             .values()
             .cloned()
-            .map(|mut info| {
-                if let Some(surface) = surfaces.get(&info.id) {
-                    if let Some(data) = surface.data::<crate::compositor::SurfaceData>() {
-                        info.content_rect = *data.content_rect.lock().unwrap();
-                    }
-                }
-                info
-            })
-            .collect()
+            .collect();
+        for info in &mut windows {
+            if let Some(data) = surfaces
+                .get(&info.id)
+                .and_then(|surface| surface.data::<crate::compositor::SurfaceData>())
+            {
+                info.content_rect = *data.content_rect.lock().unwrap();
+                info.first_frame_ready = crate::composite::has_client_frame(data);
+            }
+        }
+        windows
     }
 
     pub fn window_count(&self) -> u32 {
         self.inner.lock().unwrap().windows.len() as u32
     }
 
-    pub fn record_damage(&self) {
+    pub fn record_damage(&self, first_client_frame: bool) {
         // Use CLOCK_MONOTONIC so presentation feedback timestamps match KWin's
         // steady_clock-based nextPaintDelay calculation. Sending CLOCK_REALTIME
         // timestamps with clock_id=MONOTONIC caused KWin to compute its next
@@ -1132,6 +1137,16 @@ impl State {
             (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
         };
         self.last_damage_ns.store(now_ns, Ordering::Relaxed);
+        if first_client_frame {
+            // Wake frame waiters on an empty/placeholder-to-client-buffer
+            // transition, without broadcasting every frame of steady-state
+            // rendering. Waiters re-read the selected window, not this surface.
+            self.emit(EventBody::Damage {
+                name: self.session_name(),
+                serial: u64::from(self.next_serial()),
+                timestamp_ns: now_ns,
+            });
+        }
         // Poke the outer-view thread if one is attached. Non-blocking
         // eventfd write; never fails under normal conditions.
         if let Some(fd) = self.outer_wake_fd.lock().unwrap().as_ref() {
@@ -2280,6 +2295,7 @@ impl State {
                     // now newly-tracked windows expose `None` until the
                     // session's ListWindows handler is updated.
                     content_rect: None,
+                    first_frame_ready: false,
                 },
             );
             id

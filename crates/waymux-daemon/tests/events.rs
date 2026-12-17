@@ -208,12 +208,16 @@ async fn session_events_fire_on_create_and_destroy() {
         other => panic!("expected SessionCreated, got {:?}", other),
     }
 
-    let (resp, _) = c
+    let (resp, events) = c
         .request(RequestMethod::DestroySession { name: "ev".into() })
         .await;
     assert!(resp.ok);
-    // The supervisor broadcasts session_destroyed after the child exits.
-    let ev = c.next_event(Duration::from_secs(5)).await;
+    // Teardown completes before the reply; the subscriber may receive either first.
+    let ev = if let Some(e) = events.into_iter().next() {
+        e
+    } else {
+        c.next_event(Duration::from_secs(5)).await
+    };
     match ev.body {
         EventBody::SessionDestroyed { name, .. } => assert_eq!(name, "ev"),
         other => panic!("expected SessionDestroyed, got {:?}", other),

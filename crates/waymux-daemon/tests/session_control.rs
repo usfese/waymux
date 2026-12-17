@@ -119,6 +119,69 @@ impl Client {
 }
 
 #[tokio::test]
+async fn destroy_cleans_runtime_before_same_name_can_be_recreated() {
+    let daemon = Daemon::spawn().await;
+    let create = || {
+        RequestMethod::CreateSession(CreateSessionParams {
+            name: "reuse".into(),
+            width: 128,
+            height: 128,
+            scale: 1,
+            env: Default::default(),
+            share_clipboard: false,
+            share_audio: false,
+            mem_cap_mb: None,
+            cpu_cap_pct: None,
+            disk_quota_mb: None,
+            fd_limit: None,
+            api_key_id: None,
+            codec: None,
+            gpu_type: None,
+        })
+    };
+    let mut a = daemon.connect().await;
+    let mut b = daemon.connect().await;
+    a.hello().await;
+    b.hello().await;
+    let (a_resp, b_resp) = tokio::join!(a.request(create()), b.request(create()));
+    assert_ne!(a_resp.ok, b_resp.ok, "{a_resp:?} {b_resp:?}");
+    assert_eq!(
+        a_resp.error.or(b_resp.error).unwrap().code,
+        ErrorCode::AlreadyExists
+    );
+
+    let runtime = daemon._state.path().join("state/reuse");
+    std::fs::write(runtime.join("fixture"), "old generation").unwrap();
+    let removed = timeout(
+        Duration::from_secs(15),
+        a.request(RequestMethod::DestroySession {
+            name: "reuse".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(removed.ok, "{:?}", removed.error);
+    assert!(!runtime.exists(), "destroy replied before runtime cleanup");
+
+    let started = a.request(create()).await;
+    assert!(started.ok, "{:?}", started.error);
+    let windows = a
+        .request(RequestMethod::ListWindows {
+            name: "reuse".into(),
+        })
+        .await;
+    assert!(windows.ok, "{:?}", windows.error);
+    let _: Vec<WindowInfo> = windows.decode_result().unwrap();
+    assert!(
+        a.request(RequestMethod::DestroySession {
+            name: "reuse".into()
+        })
+        .await
+        .ok
+    );
+}
+
+#[tokio::test]
 async fn list_windows_empty_for_stub_session() {
     let d = Daemon::spawn().await;
     let mut c = d.connect().await;

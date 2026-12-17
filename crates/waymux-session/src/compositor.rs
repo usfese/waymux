@@ -889,9 +889,17 @@ impl Dispatch<WlSurface, SurfaceData> for Compositor {
                 // twice. DMA-BUFs have their own encoder/outer-view fencing.
                 let attachment = data.pending_buffer.lock().unwrap().take();
                 let mut tap_release = None;
+                let mut first_client_frame = false;
                 if let Some(next) = attachment {
                     let mut current = data.current_buffer.lock().unwrap();
                     let previous = std::mem::replace(&mut *current, next);
+                    let is_client_frame = |buffer: Option<&WlBuffer>| {
+                        buffer
+                            .and_then(|b| b.data::<BufferKind>())
+                            .is_some_and(BufferKind::is_client_frame)
+                    };
+                    first_client_frame =
+                        is_client_frame(current.as_ref()) && !is_client_frame(previous.as_ref());
                     if let Some(prev) = previous {
                         if current.as_ref() != Some(&prev) && !is_dmabuf(&prev) {
                             state.state.release_inner_buffer(&prev);
@@ -980,7 +988,6 @@ impl Dispatch<WlSurface, SurfaceData> for Compositor {
                         state.state.queue_frame_callback(cb);
                     }
                 }
-                state.state.record_damage();
                 // Register layer surfaces on first commit (equivalent to
                 // xdg_toplevel registration which happens at GetToplevel).
                 if *data.is_layer_surface.lock().unwrap() {
@@ -1030,6 +1037,7 @@ impl Dispatch<WlSurface, SurfaceData> for Compositor {
                         );
                     }
                 }
+                state.state.record_damage(first_client_frame);
             }
             wl_surface::Request::Frame { callback } => {
                 // Clients (foot, ghostty, firefox, KWin) use wl_surface.frame

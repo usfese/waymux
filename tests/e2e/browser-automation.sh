@@ -16,7 +16,9 @@ if [[ "$chromium" != /* || ! -x "$chromium" ]]; then
 fi
 
 out=$(mktemp -d /tmp/wmx-browser.XXXXXX)
-export XDG_RUNTIME_DIR="$out/run"
+# Keep the Waymux sockets legal, but leave Chrome's generated SingletonSocket
+# suffix too little room if it uses the session directory as TMPDIR.
+export XDG_RUNTIME_DIR="$out/long-runtime-path-for-browser-socket-regression"
 export XDG_STATE_HOME="$out/state"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 mkdir -m 700 "$XDG_STATE_HOME"
@@ -193,16 +195,42 @@ def until(request, accepts):
     return value
 
 
+session_dir = Path(os.environ['XDG_RUNTIME_DIR']) / 'waymux' / 'browser-e2e'
+launch_env = root / 'chromium-launch.env'
+quoted_env = shlex.quote(str(launch_env))
+
+
+def launcher(name, launch):
+    script = root / name
+    script.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$TMPDIR" "$HOME" "$XDG_RUNTIME_DIR" > {quoted_env}\n{launch}\n',
+        encoding='utf-8',
+    )
+    script.chmod(0o700)
+    return str(script)
+
+
+def launch_paths():
+    tmp, home, runtime = map(Path, launch_env.read_text(encoding='utf-8').splitlines())
+    assert home.parent == session_dir and runtime == home, (home, runtime)
+    assert tmp.is_absolute() and not tmp.is_relative_to(session_dir), tmp
+    return tmp, home
+
+
 waymux('new', 'browser-e2e', '--size', '1024x768')
+assert (session_dir / 'wayland.sock').is_socket(), session_dir
+# The old TMPDIR layout cannot fit the additional SingletonSocket suffix.
+assert len(os.fsencode(session_dir / 'browser-abcdef' / '.org.chromium.Chromium.abcdef' / 'SingletonSocket')) >= 108
 browser('start', executable='chromium', error='absolute path')
-first_executable = chromium
+delay = ''
 if os.environ.get('WAYMUX_E2E_COLD_START') == '1':
     # Deliberately beyond the command deadline, but not the first CDP handshake's.
-    delayed = root / 'cold-chromium'
-    delayed.write_text(f'#!/bin/sh\nsleep 9\nexec {shlex.quote(chromium)} "$@"\n', encoding='utf-8')
-    delayed.chmod(0o700)
-    first_executable = str(delayed)
+    delay = 'sleep 9\n'
+first_executable = launcher('launch-chromium', f'{delay}exec {shlex.quote(chromium)} "$@"')
 assert browser('start', executable=first_executable)['browser'].startswith(('Chrome/', 'Chromium/'))
+socket_tmp, browser_home = launch_paths()
+assert socket_tmp.stat().st_mode & 0o777 == 0o700, socket_tmp
+assert browser_home.stat().st_mode & 0o777 == 0o700, browser_home
 browser('start', executable=chromium, error='already running')
 tab = browser('new_tab', url=initial.as_uri())['tab']
 first = browser('snapshot', tab=tab)
@@ -247,7 +275,7 @@ downloads = until(
 )
 download = next(entry for entry in downloads['downloads'] if entry['name'] == 'fixture.txt')
 directory = Path(downloads['directory'])
-assert directory.is_relative_to(root / 'run' / 'waymux' / 'browser-e2e'), directory
+assert directory.parent == browser_home, directory
 assert Path(download['path']).parent == directory, download
 assert Path(download['path']).read_bytes() == b'waymux-download-payload', download
 
@@ -281,6 +309,27 @@ browser('navigate', tab=tab, url=initial.as_uri())
 browser('navigate', tab=tab, url=fixture.as_uri())
 browser('click', tab=tab, ref=replacement, error=stale_ref_error)
 assert named(browser('snapshot', tab=tab), 'Not applied')
+
+# A detached or adopted DOM node keeps its backend ID. The ref must still
+# belong to the same frame, and a new ref in the destination must work.
+adoption = root / 'adoption.html'
+adoption.write_text("""<!doctype html>
+<input id="target" aria-label="Move me">
+<button id="detach" onclick="window.held = document.querySelector('#target'); held.remove()">Detach</button>
+<button id="adopt" onclick="document.querySelector('iframe').contentDocument.body.append(window.held)">Adopt</button>
+<iframe srcdoc="<title>Destination</title>"></iframe>""", encoding='utf-8')
+adoption_tab = browser('new_tab', url=adoption.as_uri())['tab']
+old_ref = element_ref(browser('snapshot', tab=adoption_tab), 'Move me', 'textbox', 'type')
+browser('click', tab=adoption_tab, selector='#detach')
+browser('type', tab=adoption_tab, ref=old_ref, text='wrong', error=stale_ref_error)
+browser('click', tab=adoption_tab, selector='#adopt')
+browser('type', tab=adoption_tab, ref=old_ref, text='wrong', error=stale_ref_error)
+destination = next(frame['id'] for frame in browser('frames', tab=adoption_tab)['frames'] if frame.get('parent'))
+new_ref = element_ref(browser('snapshot', tab=adoption_tab, frame=destination), 'Move me', 'textbox', 'type')
+browser('type', tab=adoption_tab, ref=new_ref, text='right')
+assert any(node['name'] == 'Move me' and node['value'] == 'right'
+           for node in browser('snapshot', tab=adoption_tab, frame=destination)['nodes'])
+browser('close_tab', tab=adoption_tab)
 
 assert browser('dialog', tab=tab)['dialog'] is None
 confirm_ref = element_ref(browser('snapshot', tab=tab), 'Open confirmation', 'button', 'click')
@@ -331,8 +380,15 @@ assert named(browser('snapshot', tab=tab, frame=frame), 'Cross-site: Cross-site'
 browser('close_tab', tab=tab)
 assert all(info['id'] != tab for info in browser('tabs')['tabs'])
 browser('stop')
-assert not directory.exists(), f'Chromium scope survived stop: {directory}'
+assert not browser_home.exists(), f'Chromium scope survived stop: {browser_home}'
+assert not socket_tmp.exists(), f'Chromium socket directory survived stop: {socket_tmp}'
 browser('tabs', error='no browser is running')
+
+failed_executable = launcher('fail-chromium', 'exit 1')
+browser('start', executable=failed_executable, error='initialize Chromium debugging pipe')
+failed_tmp, failed_home = launch_paths()
+assert not failed_home.exists(), f'Chromium scope survived startup failure: {failed_home}'
+assert not failed_tmp.exists(), f'Chromium socket directory survived startup failure: {failed_tmp}'
 
 profile = 'Browser_proof-1'
 clean = 'Cookie: none, storage: none'
@@ -349,11 +405,15 @@ browser('start', session='browser-peer', executable=chromium, profile=profile, e
 waymux('rm', 'browser-peer')
 assert browser('stop')['graceful']
 
-browser('start', executable=chromium, profile=profile)
+tracked_executable = launcher('track-chromium', f'exec {shlex.quote(chromium)} "$@"')
+browser('start', executable=tracked_executable, profile=profile)
+recreated_tmp, recreated_home = launch_paths()
 tab = browser('new_tab', url=profile_url)['tab']
 assert named(browser('snapshot', tab=tab), saved, 'heading')
 waymux('rm', 'browser-e2e')
 waymux('new', 'browser-e2e', '--size', '1024x768')
+assert not recreated_home.exists(), f'Chromium scope survived recreation: {recreated_home}'
+assert not recreated_tmp.exists(), f'Chromium socket directory survived recreation: {recreated_tmp}'
 browser('start', executable=chromium, profile=profile)
 tab = browser('new_tab', url=profile_url)['tab']
 assert named(browser('snapshot', tab=tab), saved, 'heading')

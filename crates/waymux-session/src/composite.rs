@@ -75,6 +75,25 @@ pub fn composite_into_buf(
     Some((w, h, stride))
 }
 
+/// Test the same surface tree used for screenshots without compositing it.
+pub(crate) fn has_client_frame(root: &SurfaceData) -> bool {
+    if let Some(buffer) = root.current_buffer.lock().unwrap().as_ref() {
+        if buffer
+            .data::<BufferKind>()
+            .is_some_and(BufferKind::is_client_frame)
+        {
+            return true;
+        }
+    }
+    let children = root.children.lock().unwrap().clone();
+    children.iter().any(|child| {
+        child
+            .surface
+            .data::<SurfaceData>()
+            .is_some_and(has_client_frame)
+    })
+}
+
 /// Return the pixel dimensions of a surface's committed buffer (or fallback).
 pub fn surface_dims(root_data: &SurfaceData, fallback: (u32, u32)) -> (u32, u32) {
     // Viewport destination size takes priority over buffer size.

@@ -29,7 +29,8 @@ use waymux_cli::Connection;
 
 use waymux_protocol::{
     AttachResult, Event, EventBody, KeyState, RecordStatusResponse, RecordingCodec, RequestMethod,
-    SessionCtlRecordStarted, ViewerStarted, ViewerStatusResponse, WindowInfo,
+    SessionCtlRecordStarted, ViewerStarted, ViewerStatusResponse, WaitForFirstFrameResult,
+    WindowInfo, WindowSelector, FIRST_FRAME_CAPABILITY,
 };
 
 mod automation;
@@ -376,8 +377,12 @@ enum Cmd {
         tag: Option<String>,
         #[arg(long)]
         pid: Option<i32>,
+        /// Select the nth (0-based) matching window in window ID order.
         #[arg(long)]
         nth: Option<usize>,
+        /// Wait for a capturable client frame, not just window discovery.
+        #[arg(long)]
+        first_frame: bool,
         #[arg(long, default_value_t = 5_000)]
         timeout_ms: u32,
     },
@@ -1363,10 +1368,37 @@ async fn run_local_only(cmd: Cmd, socket: &std::path::Path, json: bool) -> Resul
             tag,
             pid,
             nth,
+            first_frame,
             timeout_ms,
         } => {
-            let matched =
-                wait_for_window(&mut conn, &name, app_id, title, tag, pid, nth, timeout_ms).await?;
+            let selector = WindowSelector {
+                app_id,
+                title,
+                tag,
+                pid,
+                nth,
+            };
+            let matched = if first_frame {
+                if !hello
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == FIRST_FRAME_CAPABILITY)
+                {
+                    bail!("NotImplemented: this daemon does not support wait --first-frame");
+                }
+                let result: WaitForFirstFrameResult = conn
+                    .request(RequestMethod::WaitForFirstFrame {
+                        name,
+                        selector,
+                        timeout_ms,
+                    })
+                    .await?
+                    .decode_result()
+                    .map_err(|e| anyhow!("decode wait_for_first_frame: {e}"))?;
+                result.window
+            } else {
+                wait_for_window(&mut conn, &name, &selector, timeout_ms).await?
+            };
             match matched {
                 Some(w) => {
                     if json {
@@ -1727,62 +1759,16 @@ async fn run_local_only(cmd: Cmd, socket: &std::path::Path, json: bool) -> Resul
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn wait_for_window(
     conn: &mut Connection,
     name: &str,
-    app_id: Option<String>,
-    title: Option<String>,
-    tag: Option<String>,
-    pid: Option<i32>,
-    nth: Option<usize>,
+    selector: &WindowSelector,
     timeout_ms: u32,
 ) -> Result<Option<WindowInfo>> {
-    fn matches(
-        w: &WindowInfo,
-        app_id: &Option<String>,
-        title: &Option<String>,
-        tag: &Option<String>,
-        pid: &Option<i32>,
-    ) -> bool {
-        if let Some(a) = app_id {
-            if &w.app_id != a {
-                return false;
-            }
-        }
-        if let Some(t) = title {
-            if &w.title != t {
-                return false;
-            }
-        }
-        if let Some(t) = tag {
-            if !w.tags.iter().any(|x| x == t) {
-                return false;
-            }
-        }
-        if let Some(p) = pid {
-            if &w.pid != p {
-                return false;
-            }
-        }
-        true
-    }
-
     conn.request(RequestMethod::Subscribe {
         topics: vec!["windows".into()],
     })
     .await?;
-
-    let resolve = |windows: Vec<WindowInfo>| -> Option<WindowInfo> {
-        let filtered: Vec<WindowInfo> = windows
-            .into_iter()
-            .filter(|w| matches(w, &app_id, &title, &tag, &pid))
-            .collect();
-        match nth {
-            None => filtered.into_iter().next(),
-            Some(n) => filtered.into_iter().nth(n),
-        }
-    };
 
     let windows: Vec<WindowInfo> = conn
         .request(RequestMethod::ListWindows {
@@ -1791,7 +1777,7 @@ async fn wait_for_window(
         .await?
         .decode_result()
         .map_err(|e| anyhow!("decode list_windows: {e}"))?;
-    if let Some(w) = resolve(windows) {
+    if let Some(w) = selector.select(windows) {
         return Ok(Some(w));
     }
 
@@ -1812,10 +1798,10 @@ async fn wait_for_window(
         let ev_session = match &ev.body {
             EventBody::WindowCreated { name: n, .. }
             | EventBody::WindowDestroyed { name: n, .. }
-            | EventBody::WindowChanged { name: n, .. } => Some(n.clone()),
+            | EventBody::WindowChanged { name: n, .. } => Some(n.as_str()),
             _ => None,
         };
-        if ev_session.as_deref() != Some(name) {
+        if ev_session != Some(name) {
             continue;
         }
         let windows: Vec<WindowInfo> = conn
@@ -1825,7 +1811,7 @@ async fn wait_for_window(
             .await?
             .decode_result()
             .map_err(|e| anyhow!("decode list_windows: {e}"))?;
-        if let Some(w) = resolve(windows) {
+        if let Some(w) = selector.select(windows) {
             return Ok(Some(w));
         }
     }
@@ -2430,6 +2416,7 @@ mod tag_cli_tests {
             focused: false,
             pid: 0,
             content_rect: None,
+            first_frame_ready: false,
         }
     }
 

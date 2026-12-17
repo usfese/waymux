@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: bash scripts/install-local [--prefix DIR] [--bindir DIR] [--ffmpeg-prefix DIR]' \
+    'Install from this checkout (default: ~/.local). --bindir uses already built binaries.' \
+    'A compatible system FFmpeg is used when available; otherwise build private FFmpeg 8.1.' \
+    'Use --ffmpeg-prefix to supply an already built private FFmpeg instead.'
+}
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+prefix="$HOME/.local"
+bindir=
+ffmpeg=
+while (($#)); do
+  case "$1" in
+    --prefix|--bindir|--ffmpeg-prefix)
+      if (($# < 2)) || [[ -z "$2" || "$2" == --* ]]; then
+        printf 'Missing value for %s\n' "$1" >&2; exit 2
+      fi
+      case "$1" in
+        --prefix) prefix=$2;;
+        --bindir) bindir=$(realpath -- "$2");;
+        --ffmpeg-prefix) ffmpeg=$(realpath -- "$2");;
+      esac
+      shift 2;;
+    -h|--help) usage; exit 0;;
+    *) usage >&2; exit 2;;
+  esac
+done
+
+prefix=$(realpath -m -- "$prefix")
+bin="$prefix/bin"
+store="$prefix/lib/waymux"
+programs=(waymux waymuxd waymux-session waymux-mcp waymux-attach waymux-run)
+for program in "${programs[@]}"; do
+  path="$bin/$program"
+  if [[ -e "$path" || -L "$path" ]]; then
+    destination=$(readlink -- "$path" || true)
+    if [[ "$destination" != "$store/"*"/bin/$program" ]]; then
+      printf 'Refusing to overwrite %s\n' "$path" >&2; exit 1
+    fi
+  fi
+done
+
+mkdir -p -- "$bin" "$store"
+work=$(mktemp -d)
+release=$(mktemp -d "$store/install.XXXXXX")
+links=$(mktemp -d "$bin/.waymux-links.XXXXXX")
+published=0
+cleanup() {
+  rm -rf -- "$work" "$links"
+  if (( !published )); then rm -rf -- "$release"; fi
+}
+trap cleanup EXIT
+
+ffmpeg_lib=
+if [[ -z "$bindir" ]]; then
+  if [[ -z "$ffmpeg" ]]; then
+    version=$(pkg-config --modversion libavcodec 2>/dev/null || true)
+    major=${version%%.*}
+    if [[ "$major" != 60 && "$major" != 61 && "$major" != 62 ]]; then
+      printf '%s\n' 'Building private FFmpeg 8.1 (system libavcodec 60–62 not found).'
+      archive="$work/ffmpeg-8.1.tar.xz"
+      curl --fail --silent --show-error --location --output "$archive" https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz
+      printf 'b072aed6871998cce9b36e7774033105ca29e33632be5b6347f3206898e0756a  %s\n' "$archive" | sha256sum --check -
+      tar -xJf "$archive" -C "$work"
+      ffmpeg="$work/ffmpeg"
+      (cd "$work/ffmpeg-8.1" && ./configure --prefix="$ffmpeg" --enable-shared --disable-static \
+        --disable-autodetect --disable-programs --disable-doc --disable-x86asm && \
+        make -j "${CARGO_BUILD_JOBS:-8}" && make install)
+      install -m 644 "$work/ffmpeg-8.1/COPYING.LGPLv2.1" "$release/FFmpeg-COPYING.LGPLv2.1"
+    fi
+  fi
+  if [[ -n "$ffmpeg" ]]; then
+    export PKG_CONFIG_PATH="$ffmpeg/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    ffmpeg_lib="$ffmpeg/lib"
+  fi
+  export CARGO_TARGET_DIR="$work/target"
+  (cd "$root" && cargo build --release --locked -p waymux-cli -p waymux-daemon -p waymux-session -p waymux-mcp -p waymux-attach)
+  bindir="$CARGO_TARGET_DIR/release"
+elif [[ -n "$ffmpeg" ]]; then
+  ffmpeg_lib="$ffmpeg/lib"
+fi
+
+mkdir "$release/bin"
+for program in waymux waymuxd waymux-session waymux-mcp waymux-attach; do
+  install -s -m 755 -- "$bindir/$program" "$release/bin/$program"
+done
+install -m 755 -- "$root/scripts/waymux-run" "$release/bin/waymux-run"
+if [[ -n "$ffmpeg_lib" ]]; then
+  mkdir "$release/lib"
+  cp -a -- "$ffmpeg_lib"/libav*.so* "$ffmpeg_lib"/libsw*.so* "$release/lib/"
+  patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$release/bin/waymux-session"
+fi
+libraries=$(env -u LD_LIBRARY_PATH ldd "$release/bin/waymux-session")
+if [[ "$libraries" == *'not found'* ]]; then
+  printf '%s\n' "$libraries" >&2; exit 1
+fi
+
+# Point each command at the same versioned bundle of sibling executables.
+for program in "${programs[@]}"; do
+  ln -s -- "$release/bin/$program" "$links/$program"
+done
+published=1
+for program in "${programs[@]}"; do
+  mv -Tf -- "$links/$program" "$bin/$program"
+done
+printf 'Installed Waymux in %s (add it to PATH if necessary).\n' "$bin"

@@ -221,66 +221,50 @@ pub(super) async fn act(
     target: TargetElement<'_>,
     action: Action<'_>,
 ) -> Result<Value> {
-    let (frame, node_id, label) =
-        match target {
-            TargetElement::Selector(selector) => {
-                let frame = catalog.select(None)?;
-                (
-                    frame,
-                    find(cdp, Some(catalog.session(frame)), selector).await?,
-                    format!("selector {selector:?}"),
-                )
-            }
-            TargetElement::Reference(element) => {
-                let frame = catalog
-                    .select(Some(&element.frame))
-                    .context(STALE_REFERENCE)?;
-                ensure!(frame.loader_id == element.loader, STALE_REFERENCE);
-                let session = Some(catalog.session(frame));
-                let tree: AxTree = cdp
-                    .request(
-                        session,
-                        Request::GetAccessibilityTree {
-                            frame_id: &frame.id,
-                        },
-                    )
-                    .await
-                    .context(STALE_REFERENCE)?;
-                ensure!(
-                    tree.nodes.iter().any(|node| !node.ignored
-                        && node.backend_dom_node_id == Some(element.backend_id)),
-                    STALE_REFERENCE
-                );
-                let _: Document = cdp
-                    .request(session, Request::GetDocument { depth: 0 })
-                    .await?;
-                let node_id = push_backend(cdp, session, element.backend_id)
-                    .await
-                    .context(STALE_REFERENCE)?;
-                (frame, node_id, "element reference".to_owned())
-            }
-        };
+    let (frame, node_id, label, ax_node) = match target {
+        TargetElement::Selector(selector) => {
+            let frame = catalog.select(None)?;
+            (
+                frame,
+                find(cdp, Some(catalog.session(frame)), selector).await?,
+                format!("selector {selector:?}"),
+                None,
+            )
+        }
+        TargetElement::Reference(element) => {
+            let frame = catalog
+                .select(Some(&element.frame))
+                .context(STALE_REFERENCE)?;
+            ensure!(frame.loader_id == element.loader, STALE_REFERENCE);
+            let session = Some(catalog.session(frame));
+            let ax_node = reference_ax_node(cdp, session, frame, element.backend_id).await?;
+            let _: Document = cdp
+                .request(session, Request::GetDocument { depth: 0 })
+                .await?;
+            let node_id = push_backend(cdp, session, element.backend_id)
+                .await
+                .context(STALE_REFERENCE)?;
+            (
+                frame,
+                node_id,
+                "element reference".to_owned(),
+                Some(ax_node),
+            )
+        }
+    };
     let session = Some(catalog.session(frame));
     match action {
         Action::Click => {
-            click(cdp, catalog, frame, node_id)
+            click(cdp, catalog, frame, node_id, ax_node)
                 .await
                 .with_context(|| format!("cannot click browser {label}"))?;
             Ok(json!({ "tab": tab, "clicked": true }))
         }
         Action::Type(text) => {
             ensure!(text.len() <= 128 << 10, "browser text exceeds 128 KiB");
-            let tree: AxTree = cdp
-                .request(
-                    session,
-                    Request::GetAccessibilityNode {
-                        node_id,
-                        fetch_relatives: false,
-                    },
-                )
-                .await?;
+            let ax_node = action_ax_node(cdp, session, node_id, ax_node).await?;
             ensure!(
-                tree.nodes.first().is_some_and(AxNode::can_type),
+                ax_node.as_ref().is_some_and(AxNode::can_type),
                 "browser {label} is not an enabled editable element"
             );
             let root = Some(catalog.root_session());
@@ -325,6 +309,54 @@ pub(super) async fn act(
     }
 }
 
+async fn reference_ax_node(
+    cdp: &mut Cdp,
+    session: Option<&str>,
+    frame: &Frame,
+    backend_node_id: u32,
+) -> Result<AxNode> {
+    // Same-process frames share a CDP session, and an adopted node keeps its
+    // backend ID. Chromium returns the target first and the frame root last.
+    let mut tree: AxTree = cdp
+        .request(
+            session,
+            Request::GetAccessibilityBackendNode {
+                backend_node_id,
+                fetch_relatives: true,
+            },
+        )
+        .await
+        .context(STALE_REFERENCE)?;
+    ensure!(
+        tree.nodes.first().is_some_and(|node| {
+            !node.ignored && node.backend_dom_node_id == Some(backend_node_id)
+        }) && tree.nodes.last().and_then(|node| node.frame_id.as_deref()) == Some(&frame.id),
+        STALE_REFERENCE
+    );
+    Ok(tree.nodes.swap_remove(0))
+}
+
+async fn action_ax_node(
+    cdp: &mut Cdp,
+    session: Option<&str>,
+    node_id: u32,
+    ax_node: Option<AxNode>,
+) -> Result<Option<AxNode>> {
+    if ax_node.is_some() {
+        return Ok(ax_node);
+    }
+    let tree: AxTree = cdp
+        .request(
+            session,
+            Request::GetAccessibilityNode {
+                node_id,
+                fetch_relatives: false,
+            },
+        )
+        .await?;
+    Ok(tree.nodes.into_iter().next())
+}
+
 async fn push_backend(cdp: &mut Cdp, session: Option<&str>, backend_node_id: u32) -> Result<u32> {
     let reply: Matches = cdp
         .request(
@@ -367,20 +399,18 @@ async fn find(cdp: &mut Cdp, session: Option<&str>, selector: &str) -> Result<u3
     }
 }
 
-async fn click(cdp: &mut Cdp, catalog: &Catalog, frame: &Frame, node_id: u32) -> Result<()> {
+async fn click(
+    cdp: &mut Cdp,
+    catalog: &Catalog,
+    frame: &Frame,
+    node_id: u32,
+    ax_node: Option<AxNode>,
+) -> Result<()> {
     let session = Some(catalog.session(frame));
     let root = catalog.root_session();
-    let tree: AxTree = cdp
-        .request(
-            session,
-            Request::GetAccessibilityNode {
-                node_id,
-                fetch_relatives: false,
-            },
-        )
-        .await?;
+    let ax_node = action_ax_node(cdp, session, node_id, ax_node).await?;
     ensure!(
-        !tree.nodes.first().is_some_and(|node| node.flag("disabled")),
+        !ax_node.is_some_and(|node| node.flag("disabled")),
         "element is disabled"
     );
     cdp.ack(Some(root), Request::BringToFront).await?;
@@ -687,6 +717,7 @@ struct AxNode {
     #[serde(rename = "backendDOMNodeId")]
     backend_dom_node_id: Option<u32>,
     parent_id: Option<String>,
+    frame_id: Option<String>,
     #[serde(default)]
     child_ids: Vec<String>,
     ignored: bool,
